@@ -107,6 +107,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
 - **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
+- **Install gate (`bhote gate <artifact>`, Play Protect for Linux):** pre-install hash + scan + classify verdict (`allow`/`warn`/`block`, NDJSON, exit 0/2/1) for tarballs, AppImages, binaries, and directories; sidecar/manifest verification, optional quarantine on block. See [`docs/INSTALL-GATE.md`](docs/INSTALL-GATE.md).
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
 ## Host Runner & Visual Reports (`host/` — `bhote`)

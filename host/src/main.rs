@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod gate;
 mod quarantine;
 mod report;
 
@@ -22,7 +23,11 @@ const SCHEMA_V1: &str = "bhote.zandbox_profile.v1";
 const SHIM_MARKER: &str = "# bhote-managed-shim v1";
 
 #[derive(Parser)]
-#[command(name = "bhote", version, about = "Fail-closed zandbox launcher, enforcer & report generator")]
+#[command(
+    name = "bhote",
+    version,
+    about = "Fail-closed zandbox launcher, enforcer & report generator"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -121,6 +126,22 @@ enum Cmd {
     Restore {
         /// Quarantine entry ID returned by `bhote quarantine` or `verify --disarm`.
         id: String,
+        /// Override quarantine vault directory.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Install gate (Play Protect for Linux): hash, scan, classify, and
+    /// verdict allow/warn/block for a tarball, AppImage, binary, or dir
+    /// before install. NDJSON findings + verdict; exit 0 allow, 2 warn, 1 block.
+    Gate {
+        /// Artifact to gate: .tar/.tar.gz/.tgz, .AppImage, binary, or directory.
+        artifact: PathBuf,
+        /// Pinned SHA-256 the artifact must match.
+        #[arg(long)]
+        expect_sha256: Option<String>,
+        /// Quarantine the artifact file when the verdict is block.
+        #[arg(long)]
+        quarantine_on_block: bool,
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
@@ -254,11 +275,15 @@ fn state_dir_for(bin_dir: &Path) -> PathBuf {
 }
 
 fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
-    let raw = fs::read_to_string(path).with_context(|| format!("read profile {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("read profile {}", path.display()))?;
     let spec: ProfileSpec =
         serde_json::from_str(&raw).with_context(|| format!("parse profile {}", path.display()))?;
     if spec.schema != SCHEMA_V1 {
-        bail!("unsupported profile schema `{}` (expected `{SCHEMA_V1}`)", spec.schema);
+        bail!(
+            "unsupported profile schema `{}` (expected `{SCHEMA_V1}`)",
+            spec.schema
+        );
     }
     if !spec.min_zandbox_version.is_empty() && !zandbox_version_ok(&spec.min_zandbox_version) {
         bail!(
@@ -340,7 +365,8 @@ fn build_zandbox_profile(
     match spec.seccomp.as_str() {
         "off" | "none" => {}
         "application" => {
-            p = p.seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
+            p = p
+                .seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
         }
         "default" | "" => {
             p = p.seccomp(Seccomp::new(SeccompProfile::Default).action(SeccompAction::Errno(1)));
@@ -669,7 +695,11 @@ fn cmd_verify(
         "disarmed": disarmed,
     });
     println!("{}", serde_json::to_string(&out)?);
-    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_quarantine(path: PathBuf, vault: Option<PathBuf>, reason: String) -> Result<ExitCode> {
@@ -692,6 +722,36 @@ fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_gate(
+    artifact: PathBuf,
+    expect_sha256: Option<String>,
+    quarantine_on_block: bool,
+    vault: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let mut verdict = gate::gate(&artifact, expect_sha256.as_deref())?;
+    for f in &verdict.findings {
+        println!("{}", serde_json::to_string(f)?);
+    }
+    if verdict.verdict == "block" && quarantine_on_block && artifact.is_file() {
+        let vdir = match vault {
+            Some(v) => v,
+            None => quarantine::default_vault_dir()?,
+        };
+        let rec = quarantine::quarantine_file(
+            &artifact,
+            &vdir,
+            &format!("install gate block, score {}", verdict.score),
+        )?;
+        verdict.quarantine_id = Some(rec.id);
+    }
+    println!("{}", serde_json::to_string(&verdict)?);
+    Ok(match verdict.verdict.as_str() {
+        "allow" => ExitCode::SUCCESS,
+        "warn" => ExitCode::from(2),
+        _ => ExitCode::from(1),
+    })
+}
+
 fn cmd_report(
     input: String,
     format: String,
@@ -708,8 +768,7 @@ fn cmd_report(
     } else {
         fs::read_to_string(&input).with_context(|| format!("read report {input}"))?
     };
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).context("parse input JSON report")?;
+    let val: serde_json::Value = serde_json::from_str(&raw).context("parse input JSON report")?;
     let html_doc = report::render_html(&val);
     let mut wrote_file = false;
 
@@ -733,7 +792,10 @@ fn cmd_report(
             "text" => print!("{}", report::render_text(&val)),
             "csv" => print!("{}", report::render_csv(&val)),
             "html" => println!("{html_doc}"),
-            "svg" => println!("{}", report::render_svg_from_html(&html_doc, font.as_deref())?),
+            "svg" => println!(
+                "{}",
+                report::render_svg_from_html(&html_doc, font.as_deref())?
+            ),
             other => bail!("unknown report format `{other}` (expected text|csv|html|svg)"),
         }
     }
@@ -779,7 +841,9 @@ fn main() -> ExitCode {
             allow_ro,
             force,
             target,
-        } => cmd_wrap(name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target),
+        } => cmd_wrap(
+            name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target,
+        ),
         Cmd::Verify {
             name,
             bin_dir,
@@ -792,6 +856,12 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Gate {
+            artifact,
+            expect_sha256,
+            quarantine_on_block,
+            vault,
+        } => cmd_gate(artifact, expect_sha256, quarantine_on_block, vault),
         Cmd::Report {
             input,
             format,
@@ -873,11 +943,21 @@ mod tests {
 
         let rec = quarantine::quarantine_file(&victim, &vault, "unit test").unwrap();
         assert!(!victim.exists());
-        assert_eq!(fs::metadata(&rec.payload_path).unwrap().permissions().mode() & 0o777, 0);
+        assert_eq!(
+            fs::metadata(&rec.payload_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
 
         quarantine::restore_entry(&rec.id, &vault).unwrap();
         assert!(victim.exists());
-        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
