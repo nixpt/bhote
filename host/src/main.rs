@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod pack;
 mod quarantine;
 mod report;
 
@@ -125,6 +126,14 @@ enum Cmd {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    /// Pack mode: many guardian dogs, quorum alarm, peer heartbeats.
+    Pack {
+        /// Path to bhote.pack_config.v1 JSON (see policies/pack.example.json).
+        #[arg(long)]
+        config: PathBuf,
+        #[command(subcommand)]
+        action: PackCmd,
+    },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
         /// Path to JSON report file (or `-` for stdin).
@@ -149,6 +158,22 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum PackCmd {
+    /// Show pack roster, territory overlaps, and current verdict.
+    Status,
+    /// Append an event to the shared bus as one dog.
+    Emit {
+        #[arg(long)] dog: String,
+        /// Event kind: heartbeat, or a finding kind.
+        #[arg(long)] kind: String,
+        #[arg(long, default_value = "info")] severity: String,
+        #[arg(long, default_value = "")] subject: String,
+    },
+    /// Evaluate quorum alarms + stale peers; exit 1 when not ok.
+    Check,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -744,6 +769,23 @@ fn cmd_report(
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_pack(config: PathBuf, action: PackCmd) -> Result<ExitCode> {
+    let cfg = pack::PackConfig::load(&config)?;
+    match action {
+        PackCmd::Emit { dog, kind, severity, subject } => {
+            let event = pack::emit(&cfg, &dog, &kind, &severity, &subject, pack::now_unix())?;
+            println!("{}", serde_json::to_string(&event)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        PackCmd::Status | PackCmd::Check => {
+            let events = pack::read_bus(&cfg.bus)?;
+            let verdict = pack::check(&cfg, &events, pack::now_unix());
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+            Ok(if verdict.ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -792,6 +834,7 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Pack { config, action } => cmd_pack(config, action),
         Cmd::Report {
             input,
             format,

@@ -153,3 +153,33 @@ Notes:
 - **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
 - **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 
+
+## The Pack (`bhote pack`)
+
+Bhote is named for the [Himalayan Sheepdog](https://en.wikipedia.org/wiki/Himalayan_Sheepdog),
+and traditionally there is never just one dog: a pack works together to
+safeguard the flock from predators, each dog watching its own ground.
+Pack mode is that model in code — multiple guardian instances sharing
+one event bus, and no single dog can raise the alarm alone.
+
+- **Roles** — each dog is a `scanner`, `trap`, `egress`, or `heartbeat`
+  instance.
+- **Territory** — paths assigned per dog; overlaps are reported so
+  double-watched and unwatched ground is visible.
+- **Shared event bus** — one append-only NDJSON file
+  (`bhote.pack_event.v1`) every dog writes findings and heartbeats to.
+- **Quorum alarm** — a subject becomes a critical pack alarm only when
+  N distinct dogs report it. One dog barking is noise; the pack
+  agreeing is a predator.
+- **Peer stale detection** — a dog whose heartbeat is older than
+  `stale_after_secs` (or missing) is reported stale. One dog sleeps,
+  the pack notices.
+
+```bash
+# config: policies/pack.example.json (bhote.pack_config.v1)
+bhote pack --config pack.json emit --dog alpha --kind heartbeat
+bhote pack --config pack.json emit --dog bravo --kind canary_trap_triggered \
+  --severity critical --subject /srv/app/blob.bin
+bhote pack --config pack.json check   # exit 1 on quorum alarm or stale peer
+bhote pack --config pack.json status  # roster verdict as JSON
+```
