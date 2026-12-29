@@ -141,6 +141,30 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
 ```
 
+### Optional YARA-X bridge (`--features yara`)
+
+Build with the `yara` cargo feature to add `bhote scan-yara`, backed by the
+pure-Rust [`yara-x`](https://crates.io/crates/yara-x) crate. The default
+build excludes `yara-x` entirely, keeping the stock binary's dependency set
+minimal. Rules are operator-supplied local files — nothing is fetched, and
+the zero-network Crush capsules are unaffected.
+
+```bash
+cargo build --release --manifest-path host/Cargo.toml --features yara
+
+# Scan a bundle against a rules file or a directory of *.yar/*.yara rules.
+# Emits the standard { ok, findings } JSON (pipe into `bhote report`);
+# --strict exits 1 on any high/critical match.
+./host/target/release/bhote scan-yara --rules ./rules/ --strict ./app-bundle
+```
+
+Each match is a `yara_match` finding whose severity comes from the rule's
+`severity` metadata (`critical|high|medium|low`, default `high`) and whose
+evidence names the rule and matched pattern offsets. Fail-closed: a rule
+compile error aborts the scan (no partial ruleset), missing paths are
+errors, and unreadable files / scan timeouts surface as `high`
+`yara_scan_error` findings rather than silent skips.
+
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
