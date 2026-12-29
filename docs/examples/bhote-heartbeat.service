@@ -1,0 +1,6 @@
+[Unit]
+Description=bhote heartbeat
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/bhote heartbeat --trap-dir %h/.local/state/bhote/traps --scan-dir %h/.local/share/app --out %h/.local/state/bhote/heartbeat.ndjson
+Type=oneshot

@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod heartbeat;
 mod quarantine;
 mod report;
 
@@ -124,6 +125,17 @@ enum Cmd {
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+    /// Emit NDJSON heartbeat (one-shot or --watch); --check-stale is dead-man check.
+    Heartbeat {
+        #[arg(long)] watch: bool,
+        #[arg(long, default_value_t = 60)] interval: u64,
+        #[arg(long)] count: Option<u64>,
+        #[arg(long)] trap_dir: Option<PathBuf>,
+        #[arg(long)] scan_dir: Option<PathBuf>,
+        #[arg(long)] out: Option<PathBuf>,
+        #[arg(long)] check_stale: Option<PathBuf>,
+        #[arg(long, default_value_t = 300)] max_age: u64,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -792,6 +804,9 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Heartbeat { watch, interval, count, trap_dir, scan_dir, out, check_stale, max_age } => {
+            heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
+        }
         Cmd::Report {
             input,
             format,

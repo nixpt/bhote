@@ -77,3 +77,10 @@ by `host/` (`bhote`):
 
 **Warning:** `zandbox` `0.1.x` has `GHSA-3f3h-pqxc-9g5q` (fd inheritance).
 Always pin `zandbox >= 0.2.0` (`bhote-host` enforces this gate).
+
+## Heartbeat
+`bhote heartbeat` emits one NDJSON `bhote.heartbeat.v1` line (timestamp,
+seq, trap status, scan summary, registry stub). `--watch --interval N`
+loops; `--out FILE` appends for dead-man checks:
+`bhote heartbeat --check-stale FILE --max-age 900` exits 1 if stale.
+systemd examples: `docs/examples/bhote-heartbeat.{service,timer}`.
