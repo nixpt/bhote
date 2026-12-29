@@ -9,7 +9,9 @@ language = "crush"
 category = "cli"
 
 [capabilities]
+# bytes.get and math.log are ambient in newer crush-ast, but required on v0.13.0.
 required = [
+    "bytes.get",
     "crypto.sha256",
     "fs.exists",
     "fs.is_dir",
@@ -19,6 +21,7 @@ required = [
     "fs.read_bytes",
     "fs.stat",
     "io.print",
+    "math.log",
     "sys.args",
     "sys.exit",
 ]
