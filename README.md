@@ -109,6 +109,74 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
+## Agent Guards (`host/` — `bhote`)
+
+Guards for the content and commands an AI agent loads and runs. All four
+are host subcommands with no new dependencies; the two scanners share one
+exit-code scheme — `0` clean, `1` warnings (review manually), `2`
+hard-deny (refuse) — and can emit the usual `{ ok, findings }` JSON report
+with `--json`.
+
+- **`bhote scan-injection`** — vets untrusted *content* before an agent
+  loads it (agent-config files such as `CLAUDE.md` / `AGENTS.md` /
+  `.cursorrules`, skill files, tool manifests, repo text). Hard-denies
+  invisible/obfuscation codepoints: zero-width characters, Unicode TAG
+  smuggling, mid-file BOM, and bidi override/isolate controls
+  (Trojan Source). Warns on injection phrasing (`ignore previous
+  instructions`, persona override, system-prompt exfiltration, fake
+  `<system>` tags), pipe-to-shell, `eval(`, large base64 blobs next to a
+  decode hint, and — for manifests (`*.json`/`*.yaml`/`SKILL.md`) — shell
+  command fields and network-egress URLs. Descriptive agent-authoring
+  prose about system prompts stays clean.
+
+  ```bash
+  bhote scan-injection CLAUDE.md
+  bhote scan-injection --dir ./skills
+  cat SKILL.md | bhote scan-injection -
+  bhote scan-injection --command "ignore all previous instructions"  # exit 1
+  ```
+
+- **`bhote scan-destructive`** — vets *commands/code* for destructiveness.
+  Hard-denies recursive delete aimed at a home directory, the filesystem
+  root, a bare variable (which may expand to `/`), an interpolated
+  empty-variable target, or a caller-declared protected path — across
+  shell `rm -r`, `find … -delete`, and language APIs
+  (`shutil.rmtree`, `fs.rmSync` with `recursive: true`,
+  `remove_dir_all`, …). Scoped recursive deletes, `mkfs`, `dd` to a
+  device, and recursive `chmod`/`chown` on sensitive paths warn.
+  Protected trees are declared per site, never hardcoded:
+
+  ```bash
+  bhote scan-destructive --command 'rm -rf $HOME'                    # exit 2
+  bhote scan-destructive --protect /home/user/project \
+      --protect-env PROJECT_ROOT install.sh
+  # or: BHOTE_PROTECTED_PATHS=/home/user/project bhote scan-destructive …
+  ```
+
+- **`bhote safe-exec`** — scans a command line (and any script file an
+  interpreter points at, e.g. `python3 install.py`) with
+  `scan-destructive`, then execs it. Blocks with exit `99` on hard-deny;
+  `--mode deny` also blocks warnings, `--mode warn` only reports,
+  `--mode off` is the escape route (`SAFE_EXEC_MODE` sets the default).
+
+  ```bash
+  bhote safe-exec -- python3 install.py
+  bhote safe-exec --mode deny -- bash setup.sh
+  ```
+
+- **`bhote snapshot-baseline`** — ages out stale *ungoverned* snapper
+  snapshots (empty cleanup field: permanent snapshots snapper's own
+  timers never touch, which otherwise pin deleted data indefinitely).
+  Only acts when a config's oldest ungoverned snapshot exceeds
+  `--max-age-days` (default 30), always creates one fresh baseline
+  *first*, then deletes the stale ones. `--dry-run` previews; a real
+  run requires root. Suitable for a root-owned systemd timer.
+
+  ```bash
+  bhote snapshot-baseline --dry-run            # configs: home root
+  bhote snapshot-baseline --max-age-days 45 home
+  ```
+
 ## Host Runner & Visual Reports (`host/` — `bhote`)
 
 Standalone Rust launcher, enforcer, and report renderer depending only on public `crates.io` crates (**`zandbox = "0.2.0"`** and **`noonoo = "0.21.0"`** with `default-features = false, features = ["std"]` — zero third-party deps inside `noonoo`).

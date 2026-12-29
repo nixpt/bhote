@@ -3,8 +3,13 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod destructive;
+mod guards;
+mod injection;
 mod quarantine;
 mod report;
+mod safe_exec;
+mod snapshot;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -22,7 +27,7 @@ const SCHEMA_V1: &str = "bhote.zandbox_profile.v1";
 const SHIM_MARKER: &str = "# bhote-managed-shim v1";
 
 #[derive(Parser)]
-#[command(name = "bhote", version, about = "Fail-closed zandbox launcher, enforcer & report generator")]
+#[command(name = "bhote", version, about = "Fail-closed zandbox launcher, enforcer, agent guards & report generator")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -148,6 +153,88 @@ enum Cmd {
         /// Fail with exit code 1 when the report is not ok (CI/install gate).
         #[arg(long)]
         strict: bool,
+    },
+    /// Scan untrusted content (agent config, skill files, manifests)
+    /// for prompt-injection / obfuscation. Exit 0 clean, 1 warnings,
+    /// 2 hard-deny.
+    ScanInjection {
+        /// File to scan, or `-` for stdin (default).
+        input: Option<String>,
+        /// Scan a literal string instead of a file.
+        #[arg(long)]
+        command: Option<String>,
+        /// Recursively scan a directory (per-file findings).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Suppress the clean/summary message.
+        #[arg(long, short)]
+        quiet: bool,
+        /// Emit the bhote JSON report shape on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan a command or script for destructive patterns (recursive
+    /// delete of home/root/protected paths, find -delete, mkfs, …).
+    /// Exit 0 clean, 1 warnings, 2 hard-deny.
+    ScanDestructive {
+        /// File to scan, or `-` for stdin (default).
+        input: Option<String>,
+        /// Scan a literal command string instead of a file.
+        #[arg(long)]
+        command: Option<String>,
+        /// Path that must never be recursively deleted (repeatable;
+        /// also `BHOTE_PROTECTED_PATHS`, colon-separated).
+        #[arg(long)]
+        protect: Vec<String>,
+        /// Environment variable name whose expansion must never be
+        /// recursively deleted (repeatable; also
+        /// `BHOTE_PROTECTED_VARS`).
+        #[arg(long)]
+        protect_env: Vec<String>,
+        /// Suppress the clean/summary message.
+        #[arg(long, short)]
+        quiet: bool,
+        /// Emit the bhote JSON report shape on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan a command (and any script it points at) with
+    /// scan-destructive, then exec it. Exit 99 when blocked.
+    SafeExec {
+        /// default (block hard-deny) | deny (block warnings too) |
+        /// warn (report only) | off (no scan). Overrides
+        /// `SAFE_EXEC_MODE`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Path that must never be recursively deleted (repeatable).
+        #[arg(long)]
+        protect: Vec<String>,
+        /// Environment variable name that must never be recursively
+        /// deleted (repeatable).
+        #[arg(long)]
+        protect_env: Vec<String>,
+        /// Command and arguments to run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Age out stale ungoverned snapper snapshots: create a fresh
+    /// baseline first, then delete stale permanent snapshots.
+    SnapshotBaseline {
+        /// Report what would happen, change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only act when the oldest ungoverned snapshot is older
+        /// than this many days.
+        #[arg(long, default_value_t = 30)]
+        max_age_days: i64,
+        /// snapper executable (default: `snapper` on PATH).
+        #[arg(long, default_value = "snapper")]
+        snapper_bin: PathBuf,
+        /// Also append log lines to this file.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        /// Snapper config names (default: home root).
+        configs: Vec<String>,
     },
 }
 
@@ -744,6 +831,224 @@ fn cmd_report(
     Ok(ExitCode::SUCCESS)
 }
 
+fn read_scan_input(
+    input: Option<String>,
+    command: Option<String>,
+) -> Result<Option<(String, String)>> {
+    if let Some(text) = command {
+        return Ok(Some((text, "<command>".to_string())));
+    }
+    match input.as_deref() {
+        None | Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            Ok(Some((buf, "<stdin>".to_string())))
+        }
+        Some(path) => {
+            let content =
+                guards::read_text_file(Path::new(path)).with_context(|| format!("read {path}"))?;
+            Ok(content.map(|text| (text, path.to_string())))
+        }
+    }
+}
+
+fn emit_scan(
+    scanner: &str,
+    findings: &[guards::Finding],
+    source: &str,
+    quiet: bool,
+    json: bool,
+) -> ExitCode {
+    if json {
+        println!("{}", guards::render_json(findings, source));
+        ExitCode::from(guards::verdict(findings))
+    } else {
+        ExitCode::from(guards::report(scanner, findings, source, quiet))
+    }
+}
+
+fn cmd_scan_injection(
+    input: Option<String>,
+    command: Option<String>,
+    dir: Option<PathBuf>,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    if let Some(root) = dir {
+        let mut all: Vec<(String, Vec<guards::Finding>)> = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&d)
+                .with_context(|| format!("read directory {}", d.display()))?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                        stack.push(path);
+                    }
+                } else if let Some(text) = guards::read_text_file(&path)? {
+                    let source = path.display().to_string();
+                    let findings = injection::scan(&text, guards::looks_like_manifest(&source));
+                    all.push((source, findings));
+                }
+            }
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let worst = all
+            .iter()
+            .map(|(_, f)| guards::verdict(f))
+            .max()
+            .unwrap_or(0);
+        if json {
+            let flat: Vec<guards::Finding> =
+                all.iter().flat_map(|(_, f)| f.iter().cloned()).collect();
+            println!(
+                "{}",
+                guards::render_json(&flat, &root.display().to_string())
+            );
+        } else {
+            for (source, findings) in &all {
+                if !findings.is_empty() {
+                    guards::report("scan-injection", findings, source, true);
+                }
+            }
+            if !quiet {
+                let verdict = match worst {
+                    2 => "HARD-DENY",
+                    1 => "warnings",
+                    _ => "clean",
+                };
+                eprintln!(
+                    "\n  scan-injection --dir {}: {} file(s) scanned, worst={verdict}",
+                    root.display(),
+                    all.len()
+                );
+            }
+        }
+        return Ok(ExitCode::from(worst));
+    }
+    match read_scan_input(input, command)? {
+        Some((text, source)) => {
+            let findings = injection::scan(&text, guards::looks_like_manifest(&source));
+            Ok(emit_scan("scan-injection", &findings, &source, quiet, json))
+        }
+        None => {
+            eprintln!("  scan-injection: input looks binary — skipped");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_scan_destructive(
+    input: Option<String>,
+    command: Option<String>,
+    protect: Vec<String>,
+    protect_env: Vec<String>,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let protect = destructive::Protect {
+        paths: protect,
+        vars: protect_env,
+    }
+    .with_env_fallbacks();
+    match read_scan_input(input, command)? {
+        Some((text, source)) => {
+            let findings = destructive::scan(&text, &protect);
+            Ok(emit_scan(
+                "scan-destructive",
+                &findings,
+                &source,
+                quiet,
+                json,
+            ))
+        }
+        None => {
+            eprintln!("  scan-destructive: input looks binary — skipped");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_safe_exec(
+    mode: Option<String>,
+    protect: Vec<String>,
+    protect_env: Vec<String>,
+    command: Vec<String>,
+) -> Result<ExitCode> {
+    // Clap's trailing_var_arg keeps a leading `--` in some positions;
+    // strip one separator so `safe-exec -- echo hi` runs `echo`.
+    let command: Vec<String> = match command.split_first() {
+        Some((first, rest)) if first == "--" => rest.to_vec(),
+        _ => command,
+    };
+    if command.is_empty() {
+        bail!("safe-exec: no command given");
+    }
+    let mode = match mode {
+        Some(m) => safe_exec::Mode::parse(&m)
+            .with_context(|| format!("unknown safe-exec mode `{m}` (default|warn|deny|off)"))?,
+        None => safe_exec::Mode::from_env(),
+    };
+    if mode != safe_exec::Mode::Off {
+        let protect = destructive::Protect {
+            paths: protect,
+            vars: protect_env,
+        }
+        .with_env_fallbacks();
+        let outcomes =
+            safe_exec::scan_command(&command, &protect).context("scan command before exec")?;
+        for outcome in &outcomes {
+            if !outcome.findings.is_empty() {
+                guards::report("scan-destructive", &outcome.findings, &outcome.source, true);
+            }
+        }
+        if let Some(blocked) = safe_exec::blocking(&outcomes, mode) {
+            let verdict = guards::verdict(&blocked.findings);
+            eprintln!(
+                "safe-exec: BLOCKED {} (scan returned {})",
+                blocked.label,
+                if verdict >= 2 { "hard-deny" } else { "warn" }
+            );
+            return Ok(ExitCode::from(99));
+        }
+    }
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .exec();
+    bail!("safe-exec: exec {}: {err}", command[0])
+}
+
+fn cmd_snapshot_baseline(
+    dry_run: bool,
+    max_age_days: i64,
+    snapper_bin: PathBuf,
+    log_file: Option<PathBuf>,
+    configs: Vec<String>,
+) -> Result<ExitCode> {
+    let configs = if configs.is_empty() {
+        vec!["home".to_string(), "root".to_string()]
+    } else {
+        configs
+    };
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    snapshot::run(&snapshot::Options {
+        dry_run,
+        max_age_days,
+        configs,
+        snapper_bin,
+        log_file,
+        now_epoch,
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -801,6 +1106,34 @@ fn main() -> ExitCode {
             font,
             strict,
         } => cmd_report(input, format, html, svg, csv, font, strict),
+        Cmd::ScanInjection {
+            input,
+            command,
+            dir,
+            quiet,
+            json,
+        } => cmd_scan_injection(input, command, dir, quiet, json),
+        Cmd::ScanDestructive {
+            input,
+            command,
+            protect,
+            protect_env,
+            quiet,
+            json,
+        } => cmd_scan_destructive(input, command, protect, protect_env, quiet, json),
+        Cmd::SafeExec {
+            mode,
+            protect,
+            protect_env,
+            command,
+        } => cmd_safe_exec(mode, protect, protect_env, command),
+        Cmd::SnapshotBaseline {
+            dry_run,
+            max_age_days,
+            snapper_bin,
+            log_file,
+            configs,
+        } => cmd_snapshot_baseline(dry_run, max_age_days, snapper_bin, log_file, configs),
     };
     match res {
         Ok(code) => code,
