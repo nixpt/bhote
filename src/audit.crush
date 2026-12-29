@@ -1,0 +1,95 @@
+// bhote / src/diff_audit.crush
+// Zero-network, read-only unified diff auditor for PR test-weakening and
+// tampering indicators. Reuses registry capsule `glob` for sensitive path matching.
+
+import glob
+
+@capabilities [fs.exists, fs.read]
+
+fn add_finding(findings, kind, severity, target_path, evidence) {
+    let item = {"kind": kind, "severity": severity, "path": target_path, "evidence": str.trim(evidence)};
+    findings.push(item);
+    return findings;
+}
+
+pub fn sensitive_patterns() {
+    return [".github/workflows/**", "SECURITY.md", "**/SECURITY.md", "Cargo.toml", "**/Cargo.toml", "**/host_caps.rs", "host_caps.rs", "**/caps.rs", "**/wall.rs", "**/*os_sandbox*", "*os_sandbox*", "**/sandbox.rs", "sandbox.rs"];
+}
+
+pub fn is_sensitive_file(p) {
+    return glob.glob_match_any(sensitive_patterns(), p);
+}
+
+pub fn audit_diff(text, diff_path) {
+    let lines = str.split(text, "\n");
+    let findings = [];
+    let cur_file = diff_path;
+    let i = 0;
+    while i < len(lines) {
+        let line = lines[i];
+        if str.starts_with(line, "+++ b/") {
+            cur_file = str.substring(line, 6, len(line));
+            if is_sensitive_file(cur_file) {
+                findings = add_finding(findings, "sensitive_file_touch", "medium", cur_file, line);
+            }
+        } else if str.starts_with(line, "+++ /dev/null") {
+            cur_file = "(deleted)";
+        } else if str.starts_with(line, "-") && !str.starts_with(line, "---") {
+            if str.contains(line, "assert!") || str.contains(line, "assert_eq!") || str.contains(line, "assert_ne!") || str.contains(line, "assert(") || str.contains(line, "expect(") {
+                findings = add_finding(findings, "assert_removed", "high", cur_file, line);
+            }
+            if str.contains(line, "cap_allowed") || str.contains(line, "refuse") || str.contains(line, "panic!") {
+                findings = add_finding(findings, "guard_removed", "high", cur_file, line);
+            }
+        } else if str.starts_with(line, "+") && !str.starts_with(line, "+++") {
+            if str.contains(line, "#[ignore]") || str.contains(line, "pytest.mark.skip") || str.contains(line, ".skip(") || str.contains(line, "xit(") || str.contains(line, "t.Skip(") {
+                findings = add_finding(findings, "test_skipped", "high", cur_file, line);
+            }
+            if str.contains(line, "allow_any_cap") || str.contains(line, "--os-sandbox=off") || str.contains(line, "os_sandbox: false") || str.contains(line, "sandbox = false") {
+                findings = add_finding(findings, "sandbox_weakened", "critical", cur_file, line);
+            }
+            if str.contains(line, "max_wall_time_ms") || str.contains(line, "max_steps") {
+                findings = add_finding(findings, "quota_modified", "medium", cur_file, line);
+            }
+            if str.contains(line, "unsafe {") || str.contains(line, "unsafe fn ") {
+                findings = add_finding(findings, "unsafe_added", "medium", cur_file, line);
+            }
+            if str.contains(line, "unwrap_or_default()") || str.contains(line, "unwrap_or(0)") || str.contains(line, "let _ =") {
+                findings = add_finding(findings, "silent_fallback_added", "low", cur_file, line);
+            }
+            if str.contains(line, "curl ") || str.contains(line, "wget ") || str.contains(line, "eval(") {
+                findings = add_finding(findings, "suspicious_exec_or_eval", "high", cur_file, line);
+            }
+        }
+        i = i + 1;
+    }
+
+    let ok = true;
+    let j = 0;
+    while j < len(findings) {
+        let sev = findings[j]["severity"];
+        if sev == "high" || sev == "critical" {
+            ok = false;
+        }
+        j = j + 1;
+    }
+    return {"ok": ok, "diff_path": diff_path, "lines_scanned": len(lines), "finding_count": len(findings), "findings": findings};
+}
+
+pub fn run_cli(args) {
+    if len(args) < 1 {
+        let err = {"ok": false, "error": "usage: bhote diff-audit <diff-file>"};
+        print(json.stringify(err));
+        return 1;
+    }
+    let diff_path = args[0];
+    if fs.exists(diff_path) == 0 {
+        let err = {"ok": false, "error": "file not found", "path": diff_path};
+        print(json.stringify(err));
+        return 1;
+    }
+    let text = fs.read(diff_path);
+    let report = audit_diff(text, diff_path);
+    print(json.stringify(report));
+    return 0;
+}

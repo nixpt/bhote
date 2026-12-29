@@ -43,17 +43,22 @@ jobs:
         with:
           version: "0.13.0"
           sha256: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
-      - name: Run zero-cap profile_emit.crush
+      - name: Check capsule manifest & capabilities with crush-pkg
+        run: crush-pkg check --message-format json
+      - name: Run zero-cap profile_emit.crush via pinned deps
         run: |
-          crush-run run capsules/profile_emit.crush demo-app /var/lib/demo-app < /dev/null > /tmp/profile.json
+          mkdir -p _deps
+          for r in glob-crush path-crush schema-crush semver-crush; do
+            git clone --depth 1 --branch v0.1.0 "https://github.com/nixpt/$r.git" "_deps/$r"
+          done
+          LIBS="-L src -L _deps/glob-crush/src -L _deps/path-crush/src -L _deps/schema-crush/src -L _deps/semver-crush/src"
+          crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush demo-app /var/lib/demo-app < /dev/null > /tmp/profile.json
           cat /tmp/profile.json
           python3 -c 'import json; d=json.load(open("/tmp/profile.json")); assert d["net_ns"] is True and d["readonly_root"] is True and d["min_zandbox_version"]=="0.2.0"'
-          crush-run run capsules/profile_emit.crush bhote-scan "" scanner < /dev/null | \
+          crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush bhote-scan "" scanner < /dev/null | \
             python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["allow_write"]==[] and d["cgroup"]["pids_max"]==16'
-      - name: Compile check all capsules
-        run: |
-          for f in capsules/*.crush; do
-            crushc "$f" -o "/tmp/$(basename "$f" .crush).cvm1"
+          for f in capsules/*.crush src/main.crush; do
+            crushc $LIBS "$f" -o "/tmp/$(basename "$f" .crush).cvm1"
           done
 
   capsules-full:
@@ -72,6 +77,11 @@ jobs:
         with:
           repository: nixpt/buckets
           path: _deps/buckets
+      - name: Checkout pinned registry capsule dependencies
+        run: |
+          for r in glob-crush path-crush schema-crush semver-crush; do
+            git clone --depth 1 --branch v0.1.0 "https://github.com/nixpt/$r.git" "_deps/$r"
+          done
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -87,4 +97,5 @@ jobs:
       - name: Run ./test.sh
         env:
           CRUSH_RUN: ${{ github.workspace }}/_deps/crush-ast/target/release/crush-run
+          DEPS_DIR: ${{ github.workspace }}/_deps
         run: ./test.sh

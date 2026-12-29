@@ -1,0 +1,211 @@
+// bhote / src/scan.crush
+// Zero-network, read-only app-bundle inventory, entropy, magic-byte mismatch,
+// and static fingerprint/exfiltration scanner written in pure Crush.
+//
+// Reuses registry capsules `glob` (skip/extension matching) and `path` (join/extension).
+// Uses host `crypto.sha256` instead of pure-Crush `hash-crush` because arithmetic
+// SHA-256 costs ~150k VM steps per 64-byte block, which is too slow for whole bundles.
+
+import glob
+import path
+
+// bytes.get and math.log are ambient in newer crush-ast, but required in @capabilities on v0.13.0.
+@capabilities [fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, crypto.sha256, bytes.get, math.log]
+
+fn add_finding(findings, kind, severity, rel_path, evidence) {
+    let item = {"kind": kind, "severity": severity, "path": rel_path, "evidence": evidence};
+    findings.push(item);
+    return findings;
+}
+
+fn is_text_ext(p) {
+    let ext = str.to_lower(path.extension(p));
+    let pats = [".js", ".mjs", ".cjs", ".ts", ".json", ".toml", ".yaml", ".yml", ".txt", ".md", ".cfg", ".ini", ".py", ".rs", ".sh", ".crush", ".html", ".css", ".xml"];
+    return glob.glob_match_any(pats, ext);
+}
+
+fn is_native_ext(p) {
+    let ext = str.to_lower(path.extension(p));
+    return glob.glob_match_any([".so", ".node", ".dll", ".dylib"], ext);
+}
+
+fn has_elf_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 127 && bytes.get(b, 1) == 69 && bytes.get(b, 2) == 76 && bytes.get(b, 3) == 70;
+}
+
+fn has_pe_magic(b) {
+    if bytes.len(b) < 2 { return false; }
+    return bytes.get(b, 0) == 77 && bytes.get(b, 1) == 90;
+}
+
+fn has_zip_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 80 && bytes.get(b, 1) == 75 && bytes.get(b, 2) == 3 && bytes.get(b, 3) == 4;
+}
+
+fn has_png_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 137 && bytes.get(b, 1) == 80 && bytes.get(b, 2) == 78 && bytes.get(b, 3) == 71;
+}
+
+// Compute Shannon entropy * 100 over up to the first 4096 bytes.
+fn entropy_x100(b) {
+    let n = bytes.len(b);
+    if n == 0 { return 0; }
+    let sample = n;
+    if sample > 4096 {
+        sample = 4096;
+    }
+    let counts = [];
+    let c = 0;
+    while c < 256 {
+        counts.push(0);
+        c = c + 1;
+    }
+    let i = 0;
+    while i < sample {
+        let bv = bytes.get(b, i);
+        counts[bv] = counts[bv] + 1;
+        i = i + 1;
+    }
+    let h = 0.0;
+    let inv_n = 1.0 / sample;
+    let ln2 = math.log(2.0);
+    let k = 0;
+    while k < 256 {
+        let cnt = counts[k];
+        if cnt > 0 {
+            let p = cnt * inv_n;
+            h = h - p * (math.log(p) / ln2);
+        }
+        k = k + 1;
+    }
+    return math.round(h * 100.0);
+}
+
+fn scan_text_patterns(findings, rel, text) {
+    let lt = str.to_lower(text);
+    if str.contains(lt, "/etc/machine-id") || str.contains(lt, "dbus/machine-id") {
+        findings = add_finding(findings, "fingerprint_machine_id", "high", rel, "references machine-id path");
+    }
+    if str.contains(lt, "/sys/class/dmi") || str.contains(lt, "dmidecode") || str.contains(lt, "product_uuid") {
+        findings = add_finding(findings, "fingerprint_dmi", "high", rel, "references DMI/hardware serial API");
+    }
+    if str.contains(lt, "/dev/tpm") || str.contains(lt, "tpm2_") {
+        findings = add_finding(findings, "fingerprint_tpm", "high", rel, "references TPM device");
+    }
+    if str.contains(lt, "keylogger") || str.contains(lt, "evdev") || str.contains(lt, "xinput") || str.contains(lt, "cgeventtap") || str.contains(lt, "getasynckeystate") {
+        findings = add_finding(findings, "input_hook", "high", rel, "references low-level input/keystroke hook");
+    }
+    if str.contains(lt, "eval(") || str.contains(lt, "new function(") {
+        if str.contains(lt, "atob(") || str.contains(lt, "fromcharcode") || str.contains(lt, "base64") {
+            findings = add_finding(findings, "obfuscated_exec", "high", rel, "dynamic eval combined with decoding/base64");
+        }
+    }
+    if str.contains(lt, "https://") || str.contains(lt, "http://") || str.contains(lt, "wss://") {
+        if str.contains(lt, "telemetry") || str.contains(lt, "beacon") || str.contains(lt, "remote_enable") || str.contains(lt, "feature_flag") || str.contains(lt, "upload") {
+            findings = add_finding(findings, "remote_endpoint_hint", "medium", rel, "URL paired with telemetry/remote-enable keyword");
+        }
+    }
+    return findings;
+}
+
+fn should_skip_dir(name) {
+    return glob.glob_match_any([".git", "target", "node_modules"], name);
+}
+
+fn collect_files(dir, out) {
+    let entries = fs.list(dir);
+    let i = 0;
+    while i < len(entries) {
+        let name = entries[i];
+        let full = name;
+        if dir != "." {
+            full = path.join(dir, name);
+        }
+        if fs.is_dir(full) == 1 {
+            if !should_skip_dir(name) {
+                out = collect_files(full, out);
+            }
+        } else if fs.is_file(full) == 1 {
+            out.push(full);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn scan_root(root_dir) {
+    let files = collect_files(root_dir, []);
+    let inventory = [];
+    let findings = [];
+    let max_bytes = 262144;
+
+    let i = 0;
+    while i < len(files) {
+        let rel = files[i];
+        let st = fs.stat(rel);
+        let size = st["size"];
+        let sha = "";
+        let ent = 0;
+        let text_like = is_text_ext(rel);
+
+        if is_native_ext(rel) {
+            findings = add_finding(findings, "native_addon", "medium", rel, "native binary extension (" + conv.to_str(size) + " bytes)");
+        }
+
+        if size <= max_bytes {
+            let b = fs.read_bytes(rel);
+            sha = crypto.sha256(b);
+            let is_elf = has_elf_magic(b);
+            let is_pe = has_pe_magic(b);
+            let is_zip = has_zip_magic(b);
+            let is_png = has_png_magic(b);
+
+            if text_like && (is_elf || is_pe || is_zip || is_png) {
+                findings = add_finding(findings, "magic_mismatch", "high", rel, "binary magic bytes inside text-like extension");
+            }
+            if is_elf && !is_native_ext(rel) {
+                findings = add_finding(findings, "hidden_elf", "high", rel, "ELF binary header without native extension");
+            }
+            if text_like && size >= 64 {
+                ent = entropy_x100(b);
+                if ent >= 585 {
+                    findings = add_finding(findings, "high_entropy_text", "high", rel, "entropy=" + conv.to_str(ent) + "/100 in text-like file");
+                }
+            }
+            if text_like && !is_elf && !is_pe && !is_zip && !is_png {
+                let txt = fs.read(rel);
+                findings = scan_text_patterns(findings, rel, txt);
+            }
+        } else {
+            findings = add_finding(findings, "oversized_skipped", "low", rel, "exceeded " + conv.to_str(max_bytes) + " byte inline limit");
+        }
+
+        let rec = {"path": rel, "size": size, "sha256": sha, "entropy_x100": ent};
+        inventory.push(rec);
+        i = i + 1;
+    }
+
+    let ok = true;
+    let j = 0;
+    while j < len(findings) {
+        let sev = findings[j]["severity"];
+        if sev == "high" || sev == "critical" {
+            ok = false;
+        }
+        j = j + 1;
+    }
+    return {"ok": ok, "files_scanned": len(inventory), "finding_count": len(findings), "findings": findings, "inventory": inventory};
+}
+
+pub fn run_cli(args) {
+    let root_dir = ".";
+    if len(args) >= 1 {
+        root_dir = args[0];
+    }
+    let report = scan_root(root_dir);
+    print(json.stringify(report));
+    return 0;
+}

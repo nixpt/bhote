@@ -1,2 +1,4 @@
 host/target/
+target/
+_deps/
 .DS_Store

@@ -1,0 +1,51 @@
+// bhote / src/main.crush
+// Unified Crush capsule entrypoint built on registry capsules:
+//   glob, path, schema, semver
+//
+// Subcommands:
+//   profile [name] [data_dir] [mode]   Emit & validate strict zandbox >= 0.2.0 profile JSON
+//   diff-audit <diff-file>             Audit unified diff for test-weakening / tampering
+//   scan [dir]                         Scan bundle directory (read-only + crypto.sha256)
+
+import profile
+import audit
+import scanner
+
+// bytes.get and math.log are ambient in newer crush-ast, but required on v0.13.0.
+@capabilities [crypto.sha256, fs.exists, fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, bytes.get, math.log]
+
+fn slice_from(arr, start) {
+    let out = [];
+    let i = start;
+    while i < len(arr) {
+        out.push(arr[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let args = sys.args();
+    if len(args) < 1 {
+        let usage = {"ok": false, "error": "usage: bhote <profile|diff-audit|scan> [args...]"};
+        print(json.stringify(usage));
+        sys.exit(2);
+    }
+    let cmd = args[0];
+    let rest = slice_from(args, 1);
+    let code = 0;
+    if cmd == "profile" {
+        code = profile.run_cli(rest);
+    } else if cmd == "diff-audit" {
+        code = audit.run_cli(rest);
+    } else if cmd == "scan" {
+        code = scanner.run_cli(rest);
+    } else {
+        let err = {"ok": false, "error": "unknown subcommand", "command": cmd};
+        print(json.stringify(err));
+        sys.exit(2);
+    }
+    if code != 0 {
+        sys.exit(code);
+    }
+}

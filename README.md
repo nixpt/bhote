@@ -43,36 +43,54 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
 - **Never auto-deletes** files or silently widens permissions.
 
-## Capsules
+## Capsules & Registry Dependencies
 
-| Capsule | Grants needed | Purpose |
-|---|---|---|
-| [`capsules/scan.crush`](capsules/scan.crush) | `--fs-read-only --fs-root <dir> --crypto` | Recursive bundle inventory (SHA-256 + size), magic-byte vs. extension mismatch, Shannon entropy check, static fingerprint/remote-enable/obfuscation scan, and unexpected native addon detection |
-| [`capsules/diff_audit.crush`](capsules/diff_audit.crush) | `--fs-read-only --fs-root <dir>` | PR diff test-weakening & sabotage detector (deleted asserts, `#[ignore]`/skip markers, `allow_any_cap` / `max_wall_time_ms` / `--os-sandbox=off`, `.github/workflows/` / `Cargo.toml` / `SECURITY.md` touches) |
-| [`capsules/profile_emit.crush`](capsules/profile_emit.crush) | *(zero host caps)* | Emits a strict fail-closed `zandbox >= 0.2.0` profile JSON spec (read-only root, isolated `net_ns`, empty caps, `env_clear`, Landlock allowlist, cgroup limits) |
+`bhote` is packaged as a [`crush-pkg`](https://github.com/nixpt/crush-ast) capsule ([`capsule.toml`](capsule.toml)) reusing four zero-capability capsules from [`nixpt/capsules`](https://github.com/nixpt/capsules) (validated by [`nixpt/capsules-hub`](https://github.com/nixpt/capsules-hub)):
+
+- [`glob`](https://github.com/nixpt/glob-crush) (`v0.1.0`, `[]`) — sensitive-file, skip-dir, and extension glob matching
+- [`path`](https://github.com/nixpt/path-crush) (`v0.1.0`, `[]`) — POSIX path join and extension extraction
+- [`schema`](https://github.com/nixpt/schema-crush) (`v0.1.0`, `[]`) — strict validation of emitted `bhote.zandbox_profile.v1` JSON
+- [`semver`](https://github.com/nixpt/semver-crush) (`v0.1.0`, `[]`) — enforces `min_zandbox_version >= 0.2.0` (`GHSA-3f3h-pqxc-9g5q` gate)
+
+*(Note: `scanner.crush` keeps host `crypto.sha256` rather than pure-Crush `hash-crush`, since arithmetic SHA-256 costs ~150k VM steps per 64-byte block — too slow for whole-bundle scanning.)*
+
+| Entrypoint | Module | Grants needed | Purpose |
+|---|---|---|---|
+| [`src/main.crush`](src/main.crush) | `profile`, `audit`, `scanner` | `--fs-read-only --fs-root <dir> --crypto` | Unified `capsule.toml` CLI (`bhote <profile\|diff-audit\|scan>`) |
+| [`capsules/scan.crush`](capsules/scan.crush) | [`src/scanner.crush`](src/scanner.crush) | `--fs-read-only --fs-root <dir> --crypto` | Least-privilege bundle inventory (SHA-256 + size), magic-byte vs. extension mismatch, Shannon entropy, static fingerprint/remote-enable/obfuscation scan, and native addon detection |
+| [`capsules/diff_audit.crush`](capsules/diff_audit.crush) | [`src/audit.crush`](src/audit.crush) | `--fs-read-only --fs-root <dir>` | Least-privilege PR diff test-weakening & sabotage detector (no `--crypto` needed) |
+| [`capsules/profile_emit.crush`](capsules/profile_emit.crush) | [`src/profile.crush`](src/profile.crush) | *(zero host caps)* | Least-privilege strict fail-closed `zandbox >= 0.2.0` profile JSON emitter & self-validator |
 
 ## Quick Start
 
+With `crush-pkg` (resolves `glob`, `path`, `schema`, `semver` from `capsule.toml` / `capsule.lock`):
+
 ```bash
-# Inspect declared capabilities without running anything
-crush-run caps capsules/scan.crush
-crush-run caps capsules/diff_audit.crush
-crush-run caps capsules/profile_emit.crush
+# Verify manifest & declared capabilities match code
+crush-pkg check --message-format json
 
-# 1. Scan an app bundle or directory (read-only, zero network)
-crush-run run --fs-read-only --fs-root ./fixtures/sample_bundle --crypto --max-steps 5000000 capsules/scan.crush < /dev/null
-
-# 2. Audit a unified diff for test-weakening or sandbox tampering
-crush-run run --fs-read-only --fs-root ./fixtures --max-steps 5000000 capsules/diff_audit.crush sample_sabotage.diff < /dev/null
-
-# 3. Emit a strict fail-closed zandbox profile JSON
-crush-run run capsules/profile_emit.crush my-app /var/lib/my-app < /dev/null
+# Build target/bhote.cvm1 and target/bhote.casm
+crush-pkg build
 ```
 
-Run the full verification suite:
+*(Note: `crush-pkg run` does not yet expose a `--crypto` flag — running `scan` via `crush-pkg run` currently fails with `unknown capability: crypto.sha256`. Execute runtime scans with `crush-run` below.)*
+
+With `crush-run` and dependency checkouts (`DEPS_DIR` holding `glob-crush`, `path-crush`, `schema-crush`, `semver-crush`, or your `~/.cache/crush-pkg/git/...` paths) for least-privilege per-wrapper grants:
 
 ```bash
-./test.sh
+LIBS="-L src -L $DEPS_DIR/glob-crush/src -L $DEPS_DIR/path-crush/src -L $DEPS_DIR/schema-crush/src -L $DEPS_DIR/semver-crush/src"
+
+# 1. Emit & validate a strict fail-closed zandbox profile JSON (zero host caps)
+crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /var/lib/my-app < /dev/null
+
+# 2. Audit a unified diff (read-only, no --crypto)
+crush-run run $LIBS --fs-read-only --fs-root ./fixtures --max-steps 5000000 capsules/diff_audit.crush sample_sabotage.diff < /dev/null
+
+# 3. Scan an app bundle or directory (read-only + crypto, zero network)
+crush-run run $LIBS --fs-read-only --fs-root ./fixtures/sample_bundle --crypto --max-steps 20000000 capsules/scan.crush < /dev/null
+
+# Full suite
+DEPS_DIR="$DEPS_DIR" ./test.sh
 ```
 
 ## Host Runner (`host/` — `bhote`)
@@ -84,7 +102,7 @@ cargo build --release --manifest-path host/Cargo.toml
 cargo test --manifest-path host/Cargo.toml
 
 # 1. Emit a strict profile with Crush (zero host caps)
-crush-run run capsules/profile_emit.crush my-app /tmp/my-app-data app < /dev/null > /tmp/my-app.json
+crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/my-app-data app < /dev/null > /tmp/my-app.json
 
 # 2. Run a command inside zandbox 0.2.0 (fail-closed by default)
 ./host/target/release/bhote run --profile /tmp/my-app.json --allow-env API_KEY -- /path/to/app
@@ -106,6 +124,6 @@ Notes:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:
 
 - **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"`).
-- **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), verifies `profile_emit.crush`, and compile-checks all `capsules/*.crush` with `crushc`.
-- **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets` and runs `./test.sh` (which requires `--fs-read-only` from `crush-ast` `#652`, not yet in the `v0.13.0` release tarball).
+- **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush` against pinned `glob`/`path`/`schema`/`semver` checkouts, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
+- **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out the four pinned registry capsule deps, and runs `./test.sh` (which requires `--fs-read-only` from `crush-ast` `#652`, not yet in the `v0.13.0` release tarball).
 

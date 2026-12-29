@@ -1,0 +1,44 @@
+[capsule]
+name = "bhote"
+version = "0.1.0"
+edition = "2026"
+license = "MIT OR Apache-2.0"
+description = "Zero-network bundle scanner, PR test-weakening diff auditor, and strict fail-closed zandbox profile emitter"
+entry = "src/main.crush"
+language = "crush"
+category = "cli"
+
+[capabilities]
+required = [
+    "crypto.sha256",
+    "fs.exists",
+    "fs.is_dir",
+    "fs.is_file",
+    "fs.list",
+    "fs.read",
+    "fs.read_bytes",
+    "fs.stat",
+    "io.print",
+    "sys.args",
+    "sys.exit",
+]
+
+[[dependencies]]
+name = "glob"
+git = "https://github.com/nixpt/glob-crush"
+tag = "v0.1.0"
+
+[[dependencies]]
+name = "path"
+git = "https://github.com/nixpt/path-crush"
+tag = "v0.1.0"
+
+[[dependencies]]
+name = "schema"
+git = "https://github.com/nixpt/schema-crush"
+tag = "v0.1.0"
+
+[[dependencies]]
+name = "semver"
+git = "https://github.com/nixpt/semver-crush"
+tag = "v0.1.0"
