@@ -5,6 +5,7 @@
 
 mod quarantine;
 mod report;
+mod signing;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -124,6 +125,40 @@ enum Cmd {
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+    /// Generate an Ed25519 keypair for signing manifests (private key 0o600).
+    Keygen {
+        /// Private key output path (default: ~/.local/state/bhote/signing.key).
+        #[arg(long)]
+        private_key: Option<PathBuf>,
+        /// Public key output path (default: ~/.local/state/bhote/signing.pub).
+        #[arg(long)]
+        public_key: Option<PathBuf>,
+        /// Overwrite existing key files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Sign a manifest file, writing an Ed25519 sidecar (`<manifest>.sig.json`).
+    SignManifest {
+        /// Manifest file to sign (e.g. a quarantine manifest.json).
+        manifest: PathBuf,
+        /// Private key path (default: ~/.local/state/bhote/signing.key).
+        #[arg(long)]
+        private_key: Option<PathBuf>,
+        /// Sidecar output path (default: <manifest>.sig.json).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a signed manifest against its sidecar and expected public key.
+    VerifyManifest {
+        /// Manifest file to verify.
+        manifest: PathBuf,
+        /// Expected public key path (default: ~/.local/state/bhote/signing.pub).
+        #[arg(long)]
+        public_key: Option<PathBuf>,
+        /// Sidecar path (default: <manifest>.sig.json).
+        #[arg(long)]
+        signature: Option<PathBuf>,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -692,6 +727,75 @@ fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_keygen(
+    private_key: Option<PathBuf>,
+    public_key: Option<PathBuf>,
+    force: bool,
+) -> Result<ExitCode> {
+    let private_path = match private_key {
+        Some(p) => p,
+        None => signing::default_private_key_path()?,
+    };
+    let public_path = match public_key {
+        Some(p) => p,
+        None => signing::default_public_key_path()?,
+    };
+    let public_hex = signing::write_keypair(&private_path, &public_path, force)?;
+    // Never print the private key; only its path and the public key.
+    let out = serde_json::json!({
+        "ok": true,
+        "algorithm": "ed25519",
+        "private_key_path": private_path,
+        "public_key_path": public_path,
+        "public_key": public_hex,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_sign_manifest(
+    manifest: PathBuf,
+    private_key: Option<PathBuf>,
+    out: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let private_path = match private_key {
+        Some(p) => p,
+        None => signing::default_private_key_path()?,
+    };
+    let out_path = out.unwrap_or_else(|| signing::default_signature_path(&manifest));
+    let signed = signing::sign_manifest(&manifest, &private_path, &out_path)?;
+    let out = serde_json::json!({
+        "ok": true,
+        "manifest": manifest,
+        "signature_path": out_path,
+        "signed": signed,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_verify_manifest(
+    manifest: PathBuf,
+    public_key: Option<PathBuf>,
+    signature: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let public_path = match public_key {
+        Some(p) => p,
+        None => signing::default_public_key_path()?,
+    };
+    let signature_path = signature.unwrap_or_else(|| signing::default_signature_path(&manifest));
+    let signed = signing::verify_manifest(&manifest, &public_path, &signature_path)?;
+    let out = serde_json::json!({
+        "ok": true,
+        "manifest": manifest,
+        "signature_path": signature_path,
+        "public_key": signed.public_key,
+        "manifest_sha256": signed.manifest_sha256,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_report(
     input: String,
     format: String,
@@ -792,6 +896,21 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Keygen {
+            private_key,
+            public_key,
+            force,
+        } => cmd_keygen(private_key, public_key, force),
+        Cmd::SignManifest {
+            manifest,
+            private_key,
+            out,
+        } => cmd_sign_manifest(manifest, private_key, out),
+        Cmd::VerifyManifest {
+            manifest,
+            public_key,
+            signature,
+        } => cmd_verify_manifest(manifest, public_key, signature),
         Cmd::Report {
             input,
             format,

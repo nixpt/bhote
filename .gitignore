@@ -2,3 +2,6 @@ host/target/
 target/
 _deps/
 .DS_Store
+# Ed25519 private keys must never be committed (see `bhote keygen`)
+*.key
+signing.key
