@@ -1,0 +1,14 @@
+[Unit]
+Description=bhote heartbeat (root: trap/scan status, dead-man)
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/bhote heartbeat --trap-dir /var/lib/bhote/traps --out /var/lib/bhote/heartbeat.ndjson
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/bhote
+StateDirectory=bhote

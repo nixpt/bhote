@@ -1,0 +1,27 @@
+[Unit]
+Description=bhote pack daemon (root: territories, quorum alarm)
+After=network.target
+Documentation=https://github.com/nixpt/bhote
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/bhote pack --config /etc/bhote/pack.json --bus /var/lib/bhote/pack-bus.ndjson --watch
+Restart=on-failure
+# Root only for territory access + alarm action; drop everything else.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/bhote /var/log/bhote
+StateDirectory=bhote
+LogsDirectory=bhote
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=bhote registry validate (unprivileged, offline)
+[Service]
+Type=oneshot
+User=bhote
+Group=bhote
+ExecStart=/usr/bin/python3 /usr/local/share/bhote/validate-registry.py /etc/bhote/registry
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+UMask=0077

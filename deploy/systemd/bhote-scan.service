@@ -1,0 +1,23 @@
+[Unit]
+Description=bhote scan (unprivileged bhote user)
+
+[Service]
+Type=oneshot
+User=bhote
+Group=bhote
+ExecStart=/usr/local/bin/bhote scan --root /srv --out /var/lib/bhote/scan.ndjson
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/bhote
+StateDirectory=bhote
+UMask=0077

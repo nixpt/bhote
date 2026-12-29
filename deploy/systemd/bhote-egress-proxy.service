@@ -1,0 +1,23 @@
+[Unit]
+Description=bhote egress allowlist proxy (root)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/bhote egress-proxy --profile /etc/bhote/profile.json --listen 127.0.0.1:18080
+Restart=on-failure
+# CAP_NET_ADMIN reserved for veth/nftables wiring; proxy alone needs none.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/log/bhote
+LogsDirectory=bhote
+
+[Install]
+WantedBy=multi-user.target

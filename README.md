@@ -145,6 +145,13 @@ Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
 
+## Privilege split (systemd)
+
+Root only for enforcement (pack, egress proxy, traps, heartbeat,
+quarantine); scan/classify/registry-validate run as unprivileged `bhote`
+with empty capability set. Units in `deploy/systemd/`, install via
+`sudo scripts/install-systemd.sh`. See [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md).
+
 ## CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:

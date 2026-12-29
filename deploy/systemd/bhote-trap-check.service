@@ -1,0 +1,14 @@
+[Unit]
+Description=bhote canary trap check (root)
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/bhote trap check --dir /var/lib/bhote/traps
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/bhote
+StateDirectory=bhote

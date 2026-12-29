@@ -1,0 +1,18 @@
+[Unit]
+Description=bhote access classifier (unprivileged)
+[Service]
+Type=oneshot
+User=bhote
+Group=bhote
+ExecStart=/bin/sh -c '/usr/local/bin/bhote classify --fail-on malicious < /var/lib/bhote/access-events.ndjson >> /var/lib/bhote/verdicts.ndjson'
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/bhote
+UMask=0077
