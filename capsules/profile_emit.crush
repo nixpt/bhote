@@ -27,25 +27,8 @@ fn build_profile(name, data_dir, allow_egress, mode) {
         mem_max_mb = 256;
         cpu_quota_pct = 50;
     }
-    return {
-        "schema": "bhote.zandbox_profile.v1",
-        "min_zandbox_version": "0.2.0",
-        "advisory_avoid": "GHSA-3f3h-pqxc-9g5q",
-        "target": name,
-        "mode": mode,
-        "net_ns": net_ns,
-        "egress_mode": egress_mode,
-        "allow_egress": allow_egress,
-        "readonly_root": true,
-        "allow_write": write_dirs,
-        "deny_read": ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi", "/dev/tpm0", "/dev/tpmrm0"],
-        "seccomp": "default",
-        "drop_capabilities": [],
-        "namespaces": ["pid", "ipc", "uts", "user", "mount", "net"],
-        "env_clear": true,
-        "path_env": "/usr/local/bin:/usr/bin:/bin",
-        "cgroup": {"pids_max": pids_max, "memory_max_mb": mem_max_mb, "cpu_quota_pct": cpu_quota_pct}
-    };
+    let cgroup = {"pids_max": pids_max, "memory_max_mb": mem_max_mb, "cpu_quota_pct": cpu_quota_pct};
+    return {"schema": "bhote.zandbox_profile.v1", "min_zandbox_version": "0.2.0", "advisory_avoid": "GHSA-3f3h-pqxc-9g5q", "target": name, "mode": mode, "net_ns": net_ns, "egress_mode": egress_mode, "allow_egress": allow_egress, "readonly_root": true, "allow_write": write_dirs, "deny_read": ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi", "/dev/tpm0", "/dev/tpmrm0"], "seccomp": "default", "drop_capabilities": [], "namespaces": ["pid", "ipc", "uts", "user", "mount", "net"], "env_clear": true, "path_env": "/usr/local/bin:/usr/bin:/bin", "cgroup": cgroup};
 }
 
 fn main() {
