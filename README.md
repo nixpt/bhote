@@ -1,10 +1,28 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="bhote banner" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/nixpt/bhote/actions/workflows/ci.yml">
+    <img src="https://github.com/nixpt/bhote/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <img src="https://img.shields.io/badge/zandbox-%3E%3D%200.2.0-14b8a6" alt="zandbox >= 0.2.0" />
+  <img src="https://img.shields.io/badge/network-zero%20grant-0f766e" alt="zero network grant" />
+</p>
+
 # bhote — Zero-Network Bundle Guard, Diff Auditor & Sandbox Profile Emitter
+
+<img src="assets/logo.jpg" alt="bhote logo" width="88" align="right" />
 
 Named after the **Bhote Kukur** (Himalayan Sheepdog), `bhote` is a **zero-network, read-only Crush capsule suite** for inspecting third-party app bundles, detecting test-weakening / sabotage PR diffs, and emitting strict fail-closed [`zandbox`](https://github.com/nixpt/zandbox) (`>= 0.2.0`) containment profiles.
 
 It works for **any** target app, package, binary bundle, or git diff — not just one desktop app.
 
 ## Architecture & Integration Seams
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="bhote architecture diagram" width="100%" />
+</p>
 
 `bhote` has **zero private repository dependencies**. Its capsules run on public [`crush-ast`](https://github.com/nixpt/crush-ast), and `bhote-host` depends only on public crates from `crates.io` (including [`zandbox`](https://crates.io/crates/zandbox) `>= 0.2.0`).
 
@@ -82,4 +100,12 @@ Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
 - **Tamper detection:** `wrap` pins the target executable's SHA-256 inside the shim and records the shim's own hash under `<bin-dir>/.bhote-wrap/<name>.json`.
+
+## CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:
+
+- **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"`).
+- **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), verifies `profile_emit.crush`, and compile-checks all `capsules/*.crush` with `crushc`.
+- **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets` and runs `./test.sh` (which requires `--fs-read-only` from `crush-ast` `#652`, not yet in the `v0.13.0` release tarball).
 

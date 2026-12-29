@@ -369,6 +369,7 @@ fn render_shim(
     format!("#!/bin/sh\n{SHIM_MARKER}\nexec {}\n", args.join(" "))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     profile: PathBuf,
     verify_sha256: Option<String>,

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  host:
+    name: Host runner (zandbox 0.2.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+      - name: Test bhote-host
+        run: cargo test --manifest-path host/Cargo.toml
+      - name: Clippy bhote-host
+        run: cargo clippy --manifest-path host/Cargo.toml --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --manifest-path host/Cargo.toml
+
+  capsules-setup-crush:
+    name: Capsules (setup-crush v0.13.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: nixpt/setup-crush@v1
+        with:
+          version: "0.13.0"
+          sha256: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
+      - name: Run zero-cap profile_emit.crush
+        run: |
+          crush-run run capsules/profile_emit.crush demo-app /var/lib/demo-app < /dev/null > /tmp/profile.json
+          cat /tmp/profile.json
+          python3 -c 'import json; d=json.load(open("/tmp/profile.json")); assert d["net_ns"] is True and d["readonly_root"] is True and d["min_zandbox_version"]=="0.2.0"'
+          crush-run run capsules/profile_emit.crush bhote-scan "" scanner < /dev/null | \
+            python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["allow_write"]==[] and d["cgroup"]["pids_max"]==16'
+      - name: Compile check all capsules
+        run: |
+          for f in capsules/*.crush; do
+            crushc "$f" -o "/tmp/$(basename "$f" .crush).cvm1"
+          done
+
+  capsules-full:
+    name: Capsules (--fs-read-only full suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Once a crush-ast release containing #652 (--fs-read-only) is published,
+    # collapse this job into capsules-setup-crush and bump the pinned version.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: nixpt/crush-ast
+          path: _deps/crush-ast
+      - uses: actions/checkout@v4
+        with:
+          repository: nixpt/buckets
+          path: _deps/buckets
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: _deps/crush-ast
+      - name: Build lean crush-run
+        run: |
+          cargo build --release \
+            --manifest-path _deps/crush-ast/Cargo.toml \
+            -p crush-lang-sdk \
+            --no-default-features \
+            --features stdlib \
+            --bin crush-run
+      - name: Run ./test.sh
+        env:
+          CRUSH_RUN: ${{ github.workspace }}/_deps/crush-ast/target/release/crush-run
+        run: ./test.sh
