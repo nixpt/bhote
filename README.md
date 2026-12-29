@@ -14,7 +14,7 @@
 
 <img src="assets/logo.jpg" alt="bhote logo" width="88" align="right" />
 
-Named after the **Bhote Kukur** (Himalayan Sheepdog), `bhote` is a **zero-network, read-only Crush capsule suite** for inspecting third-party app bundles, detecting test-weakening / sabotage PR diffs, and emitting strict fail-closed [`zandbox`](https://github.com/nixpt/zandbox) (`>= 0.2.0`) containment profiles.
+Named after the **Bhote Kukur** ([Himalayan Sheepdog](https://en.wikipedia.org/wiki/Himalayan_Sheepdog)) — a guardian dog that watches the flock and barks at anything that shouldn't be there — `bhote` is a **zero-network, read-only Crush capsule suite** for inspecting third-party app bundles, detecting test-weakening / sabotage PR diffs, and emitting strict fail-closed [`zandbox`](https://github.com/nixpt/zandbox) (`>= 0.2.0`) containment profiles.
 
 It works for **any** target app, package, binary bundle, or git diff — not just one desktop app.
 
@@ -107,6 +107,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
 - **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
+- **Canary traps (`bhote trap plant|check|remove`):** honeypot decoys for bypass detection — fake `machine-id`, TPM-ish files, a poisoned `.env` token, decoy API key and cookie, each with a unique canary value. Nothing legitimate reads them, so any atime movement, hash drift, or disappearance raises a `canary_trap_triggered` NDJSON alarm (exit 1) even if a sandbox loophole let something through. The manifest stores hashes/metadata only, never canary values; `plant` refuses non-empty dirs and `remove` only deletes its own decoys.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
 ## Host Runner & Visual Reports (`host/` — `bhote`)
@@ -135,7 +136,12 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote quarantine /path/to/suspect --reason "high entropy payload"
 ./host/target/release/bhote restore <quarantine-id>
 
-# 6. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
+# 6. Plant canary traps where a bypass would go looking, check on a timer
+./host/target/release/bhote trap plant /tmp/bhote-trap
+./host/target/release/bhote trap check /tmp/bhote-trap   # NDJSON alarms, exit 1 if touched
+./host/target/release/bhote trap remove /tmp/bhote-trap
+
+# 7. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
 ./host/target/release/bhote report --input /tmp/scan.json \
   --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
