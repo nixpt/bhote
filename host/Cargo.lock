@@ -64,6 +64,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "noonoo",
  "serde",
  "serde_json",
  "sha2",
@@ -208,6 +209,337 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "noonoo"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1a56f610d2f76e9ae8b380a306b41666ffd22d569f55e40fcfbddda8ab522ee"
+dependencies = [
+ "noonoo-a11y",
+ "noonoo-caison",
+ "noonoo-caps",
+ "noonoo-css",
+ "noonoo-csv",
+ "noonoo-dom",
+ "noonoo-engine",
+ "noonoo-events",
+ "noonoo-geometry",
+ "noonoo-headless",
+ "noonoo-html",
+ "noonoo-hx",
+ "noonoo-ini",
+ "noonoo-json",
+ "noonoo-layout",
+ "noonoo-markdown",
+ "noonoo-motion",
+ "noonoo-net",
+ "noonoo-paint",
+ "noonoo-parse",
+ "noonoo-query",
+ "noonoo-selectors",
+ "noonoo-shell",
+ "noonoo-style",
+ "noonoo-svg",
+ "noonoo-text",
+ "noonoo-toml",
+ "noonoo-ttf",
+ "noonoo-xml",
+]
+
+[[package]]
+name = "noonoo-a11y"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80422469b015862a9a1c6584cae8e8957daa44ab343b10555151835c1a573dc7"
+dependencies = [
+ "noonoo-dom",
+ "noonoo-geometry",
+ "noonoo-layout",
+ "noonoo-style",
+]
+
+[[package]]
+name = "noonoo-caison"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "246f123347fc479905f813104f068a1260c4dc14a7c53083fb7c119a2cf27f3a"
+dependencies = [
+ "noonoo-json",
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-caps"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cff2e03d80fdf395a377f49ebea8fd848d5c4a7c8beda8d3d8ed50e47377d9a8"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+]
+
+[[package]]
+name = "noonoo-css"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07ace0108a61a232111315c288850a9f323ef93368dee8c2b7321a351ddac6b7"
+dependencies = [
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-csv"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5f11b801a255784452a46661c611ca37cc753e35e407b83537964d3de81d502"
+
+[[package]]
+name = "noonoo-dom"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b7418958934a1f55499ad56d03333946dd4dff7fe896a87df981841252c940d"
+
+[[package]]
+name = "noonoo-engine"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c17173904836291e4862f50f6d57d7a159b81909dc61b1163398bff59c83d960"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+ "noonoo-geometry",
+ "noonoo-html",
+ "noonoo-layout",
+ "noonoo-net",
+ "noonoo-paint",
+ "noonoo-style",
+ "noonoo-ttf",
+]
+
+[[package]]
+name = "noonoo-events"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6aec51b5eb1438a4953e4a02afa7ee053d34705e624d3eb8266b92772bd03a6"
+dependencies = [
+ "noonoo-dom",
+]
+
+[[package]]
+name = "noonoo-geometry"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5501eb68ce1747365a34f8a6a038e1c56b90e58a6c90decc9c1de478dff5d3cd"
+
+[[package]]
+name = "noonoo-headless"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b6dcf36bbeaa8c71d1dba40899caea0d68b41d1b3b971b3cd5d3290f656854c"
+dependencies = [
+ "noonoo-a11y",
+ "noonoo-dom",
+ "noonoo-events",
+ "noonoo-geometry",
+ "noonoo-json",
+ "noonoo-layout",
+ "noonoo-style",
+]
+
+[[package]]
+name = "noonoo-html"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc82c634f0827fda1b711436dbbbd8a389d64fff068cd48e1ae67f568be958aa"
+dependencies = [
+ "noonoo-dom",
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-hx"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae58ddbeec10733ef74a4ed1c4681716db93899b54812cc2b4672c563cee3298"
+dependencies = [
+ "noonoo-dom",
+ "noonoo-events",
+ "noonoo-html",
+ "noonoo-net",
+ "noonoo-query",
+]
+
+[[package]]
+name = "noonoo-ini"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c23764a6cf0c1eb1fe5d314db771a180e5c3c4b9923dfb9ee7c720d6979332c"
+dependencies = [
+ "noonoo-json",
+]
+
+[[package]]
+name = "noonoo-json"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "490bb7a2388be67ca10d1dcbde962bde5f618a09e6a0601d2b65c103ecc311e3"
+dependencies = [
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-layout"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f65bd3b87d49c6a19137101a47b74dea352a7b11dbf907370718838d5b3c9f98"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+ "noonoo-geometry",
+ "noonoo-style",
+ "noonoo-text",
+]
+
+[[package]]
+name = "noonoo-markdown"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a121717f86279cc08d3a22d29aad8406d31552072da8746a265aef7be80ac4f3"
+
+[[package]]
+name = "noonoo-motion"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bfdf82c361e534f5ccdb4700550ecd51d7595686e979ed0b179abf4f4ce4f13"
+
+[[package]]
+name = "noonoo-net"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "151fcabd336ae889c25dbf4eeca90c6b2b9994e8e8ba69f34edfb5e5ea7ab4fd"
+
+[[package]]
+name = "noonoo-paint"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bab7b6f7c26ae0256aa1045d9909c6913946815bf977ca80c04a44faa6b4ea36"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+ "noonoo-geometry",
+ "noonoo-json",
+ "noonoo-layout",
+ "noonoo-style",
+ "noonoo-text",
+]
+
+[[package]]
+name = "noonoo-parse"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48291837d9a23f7d5114b83022bb8cc106fa448cd51b2b95bbbc88cb32b8bc70"
+
+[[package]]
+name = "noonoo-query"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42d7d39b764353760cf772dc1ed988482280bb093d124db56c98afb521c2e8d"
+dependencies = [
+ "noonoo-dom",
+ "noonoo-parse",
+ "noonoo-selectors",
+]
+
+[[package]]
+name = "noonoo-selectors"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88c22df02da9d1f2d5e7e48bbc8a1f33f5e8376caf63c69514af39efee98608f"
+dependencies = [
+ "noonoo-css",
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-shell"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f03a5a6ef2880bfb31eca4c714917f76ff1c7306c298d057e9ac01718fa987b"
+dependencies = [
+ "noonoo-a11y",
+ "noonoo-dom",
+ "noonoo-engine",
+ "noonoo-events",
+ "noonoo-geometry",
+ "noonoo-layout",
+ "noonoo-paint",
+ "noonoo-style",
+]
+
+[[package]]
+name = "noonoo-style"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e77cf19bc8f35417d8ed68da857687d1a579ca130c46918c11b7887301b16aa"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+ "noonoo-query",
+ "noonoo-selectors",
+ "noonoo-text",
+]
+
+[[package]]
+name = "noonoo-svg"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16b6dd0755a1590cf8291df3ecc4b6497a83e791843bc8d29c3573ae1f2b0d62"
+dependencies = [
+ "noonoo-css",
+ "noonoo-dom",
+ "noonoo-geometry",
+ "noonoo-paint",
+ "noonoo-xml",
+]
+
+[[package]]
+name = "noonoo-text"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4492af577642f84562d43990b7d7d36d2317792c23b5649e13e418129a92b5e1"
+
+[[package]]
+name = "noonoo-toml"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2954cbda84d6b70a753c556fc09843a1d3f63fe5507a306420580ae291eb0f3d"
+dependencies = [
+ "noonoo-json",
+ "noonoo-parse",
+]
+
+[[package]]
+name = "noonoo-ttf"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0096f0dd4e52a336d6c8cb28873c5e33799b5490b326ad4e72c0b98a555a5fc0"
+dependencies = [
+ "noonoo-geometry",
+ "noonoo-paint",
+ "noonoo-parse",
+ "noonoo-text",
+]
+
+[[package]]
+name = "noonoo-xml"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "738776f95adfb4100e01f4c7ba84f5f840f4996566bde3ee67915f42259e2631"
+dependencies = [
+ "noonoo-dom",
+ "noonoo-parse",
+]
 
 [[package]]
 name = "once_cell_polyfill"

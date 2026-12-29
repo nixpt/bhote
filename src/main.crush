@@ -3,13 +3,15 @@
 //   glob, path, schema, semver
 //
 // Subcommands:
-//   profile [name] [data_dir] [mode]   Emit & validate strict zandbox >= 0.2.0 profile JSON
-//   diff-audit <diff-file>             Audit unified diff for test-weakening / tampering
-//   scan [dir]                         Scan bundle directory (read-only + crypto.sha256)
+//   profile [name] [data_dir] [mode]             Emit & validate strict zandbox >= 0.2.0 profile JSON
+//   diff-audit [--strict] <diff-file>            Audit unified diff for test-weakening / tampering
+//   scan [--strict] [dir]                        Scan bundle directory (read-only + crypto.sha256)
+//   report [--format FMT] [--strict] <file.json> Render table/markdown/ascii/csv/html/ndjson report
 
 import profile
 import audit
 import scanner
+import reporter
 
 // bytes.get and math.log are ambient in newer crush-ast, but required on v0.13.0.
 @capabilities [crypto.sha256, fs.exists, fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, bytes.get, math.log]
@@ -27,7 +29,7 @@ fn slice_from(arr, start) {
 fn main() {
     let args = sys.args();
     if len(args) < 1 {
-        let usage = {"ok": false, "error": "usage: bhote <profile|diff-audit|scan> [args...]"};
+        let usage = {"ok": false, "error": "usage: bhote <profile|diff-audit|scan|report> [args...]"};
         print(json.stringify(usage));
         sys.exit(2);
     }
@@ -40,6 +42,8 @@ fn main() {
         code = audit.run_cli(rest);
     } else if cmd == "scan" {
         code = scanner.run_cli(rest);
+    } else if cmd == "report" {
+        code = reporter.run_cli(rest);
     } else {
         let err = {"ok": false, "error": "unknown subcommand", "command": cmd};
         print(json.stringify(err));

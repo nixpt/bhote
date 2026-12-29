@@ -3,22 +3,21 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 CRUSH_RUN="${CRUSH_RUN:-/home/antigravity/nixpt/crush-ast/target/release/crush-run}"
-DEPS_DIR="${DEPS_DIR:-$ROOT/../bhote-deps}"
+DEPS_DIR="${DEPS_DIR:-$HOME/.cache/crush-pkg/git/github.com}"
 
 LIBS=(-L "$ROOT/src")
-for dep in glob-crush path-crush schema-crush semver-crush; do
-  if [ -d "$DEPS_DIR/$dep/src" ]; then
-    LIBS+=(-L "$DEPS_DIR/$dep/src")
-  elif [ -d "$ROOT/../$dep/src" ]; then
-    LIBS+=(-L "$ROOT/../$dep/src")
-  else
-    echo "missing dependency checkout: $dep (set DEPS_DIR=<dir containing glob-crush,path-crush,schema-crush,semver-crush>)" >&2
-    exit 1
-  fi
-done
+if [ -d "$DEPS_DIR" ]; then
+  # Support both flat checkouts ($DEPS_DIR/<repo>/src) and crush-pkg cache ($DEPS_DIR/<repo-hash>/<rev>/src).
+  while IFS= read -r d; do
+    LIBS+=(-L "$d")
+  done < <(find "$DEPS_DIR" -maxdepth 3 -type d -name src | sort)
+else
+  echo "missing dependency directory: $DEPS_DIR (run crush-pkg check or set DEPS_DIR)" >&2
+  exit 1
+fi
 
 echo "=== 1. Capability audit (zero network, zero write, zero exec) ==="
-for capfile in scan.crush diff_audit.crush profile_emit.crush; do
+for capfile in scan.crush diff_audit.crush profile_emit.crush report.crush; do
   echo "--- caps: capsules/$capfile ---"
   "$CRUSH_RUN" caps "${LIBS[@]}" "$ROOT/capsules/$capfile"
 done
@@ -38,19 +37,44 @@ else
 fi
 
 echo ""
-echo "=== 3. diff_audit.crush (fs-read-only only, NO crypto, uses glob) ==="
+echo "=== 3. diff_audit.crush (fs-read-only only, NO crypto, uses glob + --strict) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures" --max-steps 5000000 "$ROOT/capsules/diff_audit.crush" sample_sabotage.diff < /dev/null | tee /tmp/bhote_diff_bad.json
 python3 -c 'import json; d=json.load(open("/tmp/bhote_diff_bad.json")); kinds={f["kind"] for f in d["findings"]}; assert d["ok"] is False and {"sensitive_file_touch","assert_removed","test_skipped","sandbox_weakened"} <= kinds, kinds; print("OK diff_audit sabotage:", sorted(kinds))'
+if "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures" --max-steps 5000000 "$ROOT/capsules/diff_audit.crush" -- --strict sample_sabotage.diff < /dev/null > /dev/null 2>&1; then
+  echo "ERROR: expected diff_audit --strict to exit non-zero on sabotage diff" >&2
+  exit 1
+else
+  echo "OK diff_audit --strict bites (non-zero exit)"
+fi
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures" --max-steps 5000000 "$ROOT/capsules/diff_audit.crush" sample_clean.diff < /dev/null | tee /tmp/bhote_diff_ok.json
 python3 -c 'import json; d=json.load(open("/tmp/bhote_diff_ok.json")); assert d["ok"] is True and d["finding_count"]==0, d; print("OK diff_audit clean")'
 
 echo ""
-echo "=== 4. scan.crush (fs-read-only + crypto, uses glob + path) ==="
+echo "=== 4. scan.crush (fs-read-only + crypto, uses glob + path + --strict) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/sample_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" < /dev/null | tee /tmp/bhote_scan.json
 python3 -c 'import json; d=json.load(open("/tmp/bhote_scan.json")); kinds={f["kind"] for f in d["findings"]}; assert d["ok"] is False and {"fingerprint_machine_id","fingerprint_tpm","obfuscated_exec","remote_endpoint_hint","high_entropy_text","native_addon","magic_mismatch"} <= kinds, kinds; print("OK scan sample_bundle:", sorted(kinds), "files=", d["files_scanned"])'
+if "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/sample_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" -- --strict < /dev/null > /dev/null 2>&1; then
+  echo "ERROR: expected scan --strict to exit non-zero on sample_bundle" >&2
+  exit 1
+else
+  echo "OK scan --strict bites (non-zero exit)"
+fi
 
 echo ""
-echo "=== 5. unified capsule entrypoint (src/main.crush) ==="
+echo "=== 5. report.crush (crush-essentials: table, csv, html, ndjson + --strict) ==="
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format table bhote_scan.json < /dev/null | grep -q "bhote report: FAIL (8 findings)" && echo "OK report table"
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format csv bhote_scan.json < /dev/null | grep -q "severity,kind,path,evidence" && echo "OK report csv"
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format ndjson bhote_scan.json < /dev/null | grep -q '"logger":"bhote"' && echo "OK report ndjson"
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format html bhote_scan.json < /dev/null | python3 -c 'import sys; h=sys.stdin.read(); assert "<!DOCTYPE html>" in h and "obfuscated_exec" in h and "{{" not in h, h[:300]; print("OK report html (template expanded cleanly)")'
+if "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format markdown --strict bhote_scan.json < /dev/null > /dev/null 2>&1; then
+  echo "ERROR: expected report --strict to exit non-zero" >&2
+  exit 1
+else
+  echo "OK report --strict bites (non-zero exit)"
+fi
+
+echo ""
+echo "=== 6. unified capsule entrypoint (src/main.crush) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures" --crypto --max-steps 5000000 "$ROOT/src/main.crush" profile demo-app /var/lib/demo-app < /dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["schema"]=="bhote.zandbox_profile.v1"; print("OK main profile")'
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures" --crypto --max-steps 5000000 "$ROOT/src/main.crush" diff-audit sample_clean.diff < /dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["ok"] is True; print("OK main diff-audit")'
 

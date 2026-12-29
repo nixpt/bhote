@@ -3,6 +3,9 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod quarantine;
+mod report;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -12,13 +15,14 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use zandbox::{Profile, Seccomp, SeccompAction, SeccompProfile};
 
 const SCHEMA_V1: &str = "bhote.zandbox_profile.v1";
 const SHIM_MARKER: &str = "# bhote-managed-shim v1";
 
 #[derive(Parser)]
-#[command(name = "bhote", version, about = "Fail-closed zandbox launcher & wrapper")]
+#[command(name = "bhote", version, about = "Fail-closed zandbox launcher, enforcer & report generator")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -47,6 +51,9 @@ enum Cmd {
         /// Delegated cgroup v2 parent directory (or set BHOTE_CGROUP_PARENT).
         #[arg(long)]
         cgroup_parent: Option<PathBuf>,
+        /// Wall-clock leash: kill the child with SIGKILL after this many ms (exit 124).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         /// Explicit opt-out: keep host network namespace instead of net_ns.
         #[arg(long)]
         no_net_ns: bool,
@@ -92,6 +99,55 @@ enum Cmd {
         /// Directory containing shims (default: ~/.local/bin).
         #[arg(long)]
         bin_dir: Option<PathBuf>,
+        /// Actively disarm (quarantine & chmod 000) any compromised shim.
+        #[arg(long)]
+        disarm: bool,
+        /// Override quarantine vault directory (default: ~/.local/state/bhote/quarantine).
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Move a suspicious file into the reversible 0o700/0o000 quarantine vault.
+    Quarantine {
+        /// File to quarantine.
+        path: PathBuf,
+        /// Override quarantine vault directory.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+        /// Human-readable reason stored in manifest.json.
+        #[arg(long, default_value = "manual quarantine")]
+        reason: String,
+    },
+    /// Restore a previously quarantined file after verifying its SHA-256.
+    Restore {
+        /// Quarantine entry ID returned by `bhote quarantine` or `verify --disarm`.
+        id: String,
+        /// Override quarantine vault directory.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
+    Report {
+        /// Path to JSON report file (or `-` for stdin).
+        #[arg(long, default_value = "-")]
+        input: String,
+        /// Output format written to stdout when no --html/--svg/--csv file is set.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Write self-contained HTML report to this path.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Write SVG report rendered via `noonoo` to this path.
+        #[arg(long)]
+        svg: Option<PathBuf>,
+        /// Write CSV findings export to this path.
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Optional TTF font for `noonoo` outlined-glyph SVG rendering.
+        #[arg(long)]
+        font: Option<PathBuf>,
+        /// Fail with exit code 1 when the report is not ok (CI/install gate).
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -377,6 +433,7 @@ fn cmd_run(
     allow_rw: Vec<PathBuf>,
     allow_ro: Vec<PathBuf>,
     cgroup_parent: Option<PathBuf>,
+    timeout_ms: Option<u64>,
     no_net_ns: bool,
     best_effort: bool,
     command: Vec<String>,
@@ -406,10 +463,36 @@ fn cmd_run(
         best_effort,
     )?;
 
-    let status = zandbox::Command::new(&exe, zprofile)
-        .args(&command[1..])
-        .status()
-        .map_err(|e| anyhow::anyhow!("zandbox failed closed for {}: {e}", exe.display()))?;
+    let cmd = zandbox::Command::new(&exe, zprofile).args(&command[1..]);
+
+    let status = if let Some(limit_ms) = timeout_ms {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("zandbox failed closed for {}: {e}", exe.display()))?;
+        let deadline = Instant::now() + Duration::from_millis(limit_ms);
+        loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let finding = serde_json::json!({
+                    "ok": false,
+                    "kind": "timeout_killed",
+                    "severity": "high",
+                    "path": exe,
+                    "evidence": format!("killed after {limit_ms}ms wall-clock leash"),
+                });
+                eprintln!("{}", serde_json::to_string(&finding)?);
+                return Ok(ExitCode::from(124));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        cmd.status()
+            .map_err(|e| anyhow::anyhow!("zandbox failed closed for {}: {e}", exe.display()))?
+    };
 
     let code = status.code().unwrap_or(1);
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
@@ -486,7 +569,12 @@ fn cmd_wrap(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode> {
+fn cmd_verify(
+    name: Option<String>,
+    bin_dir: Option<PathBuf>,
+    disarm: bool,
+    vault: Option<PathBuf>,
+) -> Result<ExitCode> {
     let dir = match bin_dir {
         Some(d) => d,
         None => default_bin_dir()?,
@@ -506,9 +594,12 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
     }
 
     let mut findings = Vec::new();
+    let mut disarmed = Vec::new();
     for rp in &records {
         let raw = fs::read_to_string(rp)?;
         let rec: WrapRecord = serde_json::from_str(&raw)?;
+        let mut compromised = false;
+        let mut reason = String::new();
         if !rec.shim_path.exists() {
             findings.push(serde_json::json!({
                 "kind": "shim_missing",
@@ -519,6 +610,8 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
         } else {
             let cur_shim_sha = sha256_file(&rec.shim_path)?;
             if cur_shim_sha != rec.shim_sha256 {
+                compromised = true;
+                reason = format!("shim `{}` SHA-256 mismatch", rec.name);
                 findings.push(serde_json::json!({
                     "kind": "shim_modified",
                     "severity": "critical",
@@ -528,6 +621,10 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
             }
         }
         if !rec.target_path.exists() {
+            compromised = true;
+            if reason.is_empty() {
+                reason = format!("target `{}` missing", rec.name);
+            }
             findings.push(serde_json::json!({
                 "kind": "target_missing",
                 "severity": "high",
@@ -537,6 +634,10 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
         } else {
             let cur_target_sha = sha256_file(&rec.target_path)?;
             if cur_target_sha != rec.target_sha256 {
+                compromised = true;
+                if reason.is_empty() {
+                    reason = format!("target `{}` SHA-256 drifted", rec.name);
+                }
                 findings.push(serde_json::json!({
                     "kind": "target_drifted",
                     "severity": "high",
@@ -545,6 +646,19 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
                 }));
             }
         }
+        if disarm && compromised && rec.shim_path.exists() {
+            let vdir = match vault.clone() {
+                Some(v) => v,
+                None => quarantine::default_vault_dir()?,
+            };
+            let qrec = quarantine::quarantine_file(&rec.shim_path, &vdir, &reason)?;
+            disarmed.push(serde_json::json!({
+                "name": rec.name,
+                "quarantine_id": qrec.id,
+                "original_path": qrec.original_path,
+                "reason": reason,
+            }));
+        }
     }
 
     let ok = findings.is_empty();
@@ -552,9 +666,82 @@ fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode
         "ok": ok,
         "checked": records.len(),
         "findings": findings,
+        "disarmed": disarmed,
     });
     println!("{}", serde_json::to_string(&out)?);
     Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+fn cmd_quarantine(path: PathBuf, vault: Option<PathBuf>, reason: String) -> Result<ExitCode> {
+    let vdir = match vault {
+        Some(v) => v,
+        None => quarantine::default_vault_dir()?,
+    };
+    let rec = quarantine::quarantine_file(&path, &vdir, &reason)?;
+    println!("{}", serde_json::to_string(&rec)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
+    let vdir = match vault {
+        Some(v) => v,
+        None => quarantine::default_vault_dir()?,
+    };
+    let rec = quarantine::restore_entry(&id, &vdir)?;
+    println!("{}", serde_json::to_string(&rec)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_report(
+    input: String,
+    format: String,
+    html: Option<PathBuf>,
+    svg: Option<PathBuf>,
+    csv: Option<PathBuf>,
+    font: Option<PathBuf>,
+    strict: bool,
+) -> Result<ExitCode> {
+    let raw = if input == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        fs::read_to_string(&input).with_context(|| format!("read report {input}"))?
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).context("parse input JSON report")?;
+    let html_doc = report::render_html(&val);
+    let mut wrote_file = false;
+
+    if let Some(hp) = html {
+        fs::write(&hp, &html_doc).with_context(|| format!("write {}", hp.display()))?;
+        wrote_file = true;
+    }
+    if let Some(sp) = svg {
+        let svg_doc = report::render_svg_from_html(&html_doc, font.as_deref())?;
+        fs::write(&sp, svg_doc).with_context(|| format!("write {}", sp.display()))?;
+        wrote_file = true;
+    }
+    if let Some(cp) = csv {
+        fs::write(&cp, report::render_csv(&val))
+            .with_context(|| format!("write {}", cp.display()))?;
+        wrote_file = true;
+    }
+
+    if !wrote_file {
+        match format.as_str() {
+            "text" => print!("{}", report::render_text(&val)),
+            "csv" => print!("{}", report::render_csv(&val)),
+            "html" => println!("{html_doc}"),
+            "svg" => println!("{}", report::render_svg_from_html(&html_doc, font.as_deref())?),
+            other => bail!("unknown report format `{other}` (expected text|csv|html|svg)"),
+        }
+    }
+
+    if strict && !report::report_ok(&val) {
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -567,6 +754,7 @@ fn main() -> ExitCode {
             allow_rw,
             allow_ro,
             cgroup_parent,
+            timeout_ms,
             no_net_ns,
             best_effort,
             command,
@@ -577,6 +765,7 @@ fn main() -> ExitCode {
             allow_rw,
             allow_ro,
             cgroup_parent,
+            timeout_ms,
             no_net_ns,
             best_effort,
             command,
@@ -591,7 +780,27 @@ fn main() -> ExitCode {
             force,
             target,
         } => cmd_wrap(name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target),
-        Cmd::Verify { name, bin_dir } => cmd_verify(name, bin_dir),
+        Cmd::Verify {
+            name,
+            bin_dir,
+            disarm,
+            vault,
+        } => cmd_verify(name, bin_dir, disarm, vault),
+        Cmd::Quarantine {
+            path,
+            vault,
+            reason,
+        } => cmd_quarantine(path, vault, reason),
+        Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Report {
+            input,
+            format,
+            html,
+            svg,
+            csv,
+            font,
+            strict,
+        } => cmd_report(input, format, html, svg, csv, font, strict),
     };
     match res {
         Ok(code) => code,
@@ -629,5 +838,46 @@ mod tests {
         assert!(spec.readonly_root);
         let p = build_zandbox_profile(&spec, &[], &[], &[], None, false, false).unwrap();
         assert!(p.is_strict());
+    }
+
+    #[test]
+    fn noonoo_renders_report_svg_and_escapes_html() {
+        let val = serde_json::json!({
+            "ok": false,
+            "files_scanned": 2,
+            "findings": [{
+                "severity": "high",
+                "kind": "obfuscated_exec",
+                "path": "<script>evil.js</script>",
+                "evidence": "eval(atob('x'))"
+            }]
+        });
+        let html = report::render_html(&val);
+        assert!(html.contains("&lt;script&gt;evil.js&lt;/script&gt;"));
+        assert!(!html.contains("<script>evil.js</script>"));
+        let svg = report::render_svg_from_html(&html, None).unwrap();
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("</svg>"));
+        assert!(!report::report_ok(&val));
+    }
+
+    #[test]
+    fn quarantine_and_restore_roundtrip() {
+        let base = std::env::temp_dir().join(format!("bhote-qtest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let victim = base.join("suspect.sh");
+        let vault = base.join("vault");
+        fs::write(&victim, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rec = quarantine::quarantine_file(&victim, &vault, "unit test").unwrap();
+        assert!(!victim.exists());
+        assert_eq!(fs::metadata(&rec.payload_path).unwrap().permissions().mode() & 0o777, 0);
+
+        quarantine::restore_entry(&rec.id, &vault).unwrap();
+        assert!(victim.exists());
+        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&base);
     }
 }

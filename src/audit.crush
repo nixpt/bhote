@@ -77,12 +77,22 @@ pub fn audit_diff(text, diff_path) {
 }
 
 pub fn run_cli(args) {
-    if len(args) < 1 {
-        let err = {"ok": false, "error": "usage: bhote diff-audit <diff-file>"};
+    let diff_path = "";
+    let strict = false;
+    let i = 0;
+    while i < len(args) {
+        if args[i] == "--strict" {
+            strict = true;
+        } else if diff_path == "" {
+            diff_path = args[i];
+        }
+        i = i + 1;
+    }
+    if diff_path == "" {
+        let err = {"ok": false, "error": "usage: bhote diff-audit [--strict] <diff-file>"};
         print(json.stringify(err));
         return 1;
     }
-    let diff_path = args[0];
     if fs.exists(diff_path) == 0 {
         let err = {"ok": false, "error": "file not found", "path": diff_path};
         print(json.stringify(err));
@@ -91,5 +101,8 @@ pub fn run_cli(args) {
     let text = fs.read(diff_path);
     let report = audit_diff(text, diff_path);
     print(json.stringify(report));
+    if strict && !report["ok"] {
+        return 1;
+    }
     return 0;
 }

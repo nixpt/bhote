@@ -45,25 +45,27 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 
 ## Capsules & Registry Dependencies
 
-`bhote` is packaged as a [`crush-pkg`](https://github.com/nixpt/crush-ast) capsule ([`capsule.toml`](capsule.toml)) reusing four zero-capability capsules from [`nixpt/capsules`](https://github.com/nixpt/capsules) (validated by [`nixpt/capsules-hub`](https://github.com/nixpt/capsules-hub)):
+`bhote` is packaged as a [`crush-pkg`](https://github.com/nixpt/crush-ast) capsule ([`capsule.toml`](capsule.toml)) built on [`crush-essentials`](https://github.com/nixpt/crush-essentials) (`v0.1.2`, 16 pure-Crush libraries) plus [`path`](https://github.com/nixpt/path-crush) (`v0.1.0`) from [`nixpt/capsules`](https://github.com/nixpt/capsules):
 
-- [`glob`](https://github.com/nixpt/glob-crush) (`v0.1.0`, `[]`) — sensitive-file, skip-dir, and extension glob matching
-- [`path`](https://github.com/nixpt/path-crush) (`v0.1.0`, `[]`) — POSIX path join and extension extraction
-- [`schema`](https://github.com/nixpt/schema-crush) (`v0.1.0`, `[]`) — strict validation of emitted `bhote.zandbox_profile.v1` JSON
-- [`semver`](https://github.com/nixpt/semver-crush) (`v0.1.0`, `[]`) — enforces `min_zandbox_version >= 0.2.0` (`GHSA-3f3h-pqxc-9g5q` gate)
+- **`glob`** — sensitive-file, skip-dir, and extension glob matching
+- **`path`** — POSIX path join and extension extraction
+- **`schema`** — strict validation of emitted `bhote.zandbox_profile.v1` JSON
+- **`semver`** — enforces `min_zandbox_version >= 0.2.0` (`GHSA-3f3h-pqxc-9g5q` gate)
+- **`table`**, **`template`**, **`csv`**, **`log`** — box/markdown/ASCII tables, XSS-safe HTML, RFC 4180 CSV, and secret-redacted NDJSON reports
 
 *(Note: `scanner.crush` keeps host `crypto.sha256` rather than pure-Crush `hash-crush`, since arithmetic SHA-256 costs ~150k VM steps per 64-byte block — too slow for whole-bundle scanning.)*
 
 | Entrypoint | Module | Grants needed | Purpose |
 |---|---|---|---|
-| [`src/main.crush`](src/main.crush) | `profile`, `audit`, `scanner` | `--fs-read-only --fs-root <dir> --crypto` | Unified `capsule.toml` CLI (`bhote <profile\|diff-audit\|scan>`) |
-| [`capsules/scan.crush`](capsules/scan.crush) | [`src/scanner.crush`](src/scanner.crush) | `--fs-read-only --fs-root <dir> --crypto` | Least-privilege bundle inventory (SHA-256 + size), magic-byte vs. extension mismatch, Shannon entropy, static fingerprint/remote-enable/obfuscation scan, and native addon detection |
-| [`capsules/diff_audit.crush`](capsules/diff_audit.crush) | [`src/audit.crush`](src/audit.crush) | `--fs-read-only --fs-root <dir>` | Least-privilege PR diff test-weakening & sabotage detector (no `--crypto` needed) |
+| [`src/main.crush`](src/main.crush) | `profile`, `audit`, `scanner`, `reporter` | `--fs-read-only --fs-root <dir> --crypto` | Unified `capsule.toml` CLI (`bhote <profile\|diff-audit\|scan\|report>`) |
+| [`capsules/scan.crush`](capsules/scan.crush) | [`src/scanner.crush`](src/scanner.crush) | `--fs-read-only --fs-root <dir> --crypto` | Least-privilege bundle inventory (SHA-256 + size), magic-byte mismatch, Shannon entropy, static indicators, `--strict` exit-1 gate |
+| [`capsules/diff_audit.crush`](capsules/diff_audit.crush) | [`src/audit.crush`](src/audit.crush) | `--fs-read-only --fs-root <dir>` | Least-privilege PR diff test-weakening & sabotage detector (no `--crypto` needed), `--strict` exit-1 gate |
 | [`capsules/profile_emit.crush`](capsules/profile_emit.crush) | [`src/profile.crush`](src/profile.crush) | *(zero host caps)* | Least-privilege strict fail-closed `zandbox >= 0.2.0` profile JSON emitter & self-validator |
+| [`capsules/report.crush`](capsules/report.crush) | [`src/reporter.crush`](src/reporter.crush) | `--fs-read-only --fs-root <dir>` | Formats any `bhote` JSON report via `crush-essentials` (`table\|markdown\|ascii\|csv\|html\|ndjson`), `--strict` exit-1 gate |
 
 ## Quick Start
 
-With `crush-pkg` (resolves `glob`, `path`, `schema`, `semver` from `capsule.toml` / `capsule.lock`):
+With `crush-pkg` (resolves `crush-essentials` + `path` from `capsule.toml` / `capsule.lock`):
 
 ```bash
 # Verify manifest & declared capabilities match code
@@ -75,27 +77,43 @@ crush-pkg build
 
 *(Note: `crush-pkg run` does not yet expose a `--crypto` flag — running `scan` via `crush-pkg run` currently fails with `unknown capability: crypto.sha256`. Execute runtime scans with `crush-run` below.)*
 
-With `crush-run` and dependency checkouts (`DEPS_DIR` holding `glob-crush`, `path-crush`, `schema-crush`, `semver-crush`, or your `~/.cache/crush-pkg/git/...` paths) for least-privilege per-wrapper grants:
+With `crush-run` and dependency checkouts (`DEPS_DIR` defaults to `~/.cache/crush-pkg/git/github.com`):
 
 ```bash
-LIBS="-L src -L $DEPS_DIR/glob-crush/src -L $DEPS_DIR/path-crush/src -L $DEPS_DIR/schema-crush/src -L $DEPS_DIR/semver-crush/src"
+LIBS="-L src"
+for d in "$DEPS_DIR"/*/*/src; do [ -d "$d" ] && LIBS="$LIBS -L $d"; done
 
 # 1. Emit & validate a strict fail-closed zandbox profile JSON (zero host caps)
 crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /var/lib/my-app < /dev/null
 
-# 2. Audit a unified diff (read-only, no --crypto)
-crush-run run $LIBS --fs-read-only --fs-root ./fixtures --max-steps 5000000 capsules/diff_audit.crush sample_sabotage.diff < /dev/null
+# 2. Audit a unified diff (read-only, no --crypto; add -- --strict to exit 1 on high/critical)
+crush-run run $LIBS --fs-read-only --fs-root ./fixtures --max-steps 5000000 capsules/diff_audit.crush -- --strict sample_sabotage.diff < /dev/null
 
-# 3. Scan an app bundle or directory (read-only + crypto, zero network)
-crush-run run $LIBS --fs-read-only --fs-root ./fixtures/sample_bundle --crypto --max-steps 20000000 capsules/scan.crush < /dev/null
+# 3. Scan an app bundle (read-only + crypto, zero network)
+crush-run run $LIBS --fs-read-only --fs-root ./fixtures/sample_bundle --crypto --max-steps 20000000 capsules/scan.crush < /dev/null > /tmp/scan.json
+
+# 4. Render table/markdown/csv/html/ndjson reports via crush-essentials
+crush-run run $LIBS --fs-read-only --fs-root /tmp --max-steps 5000000 capsules/report.crush -- --format table scan.json < /dev/null
 
 # Full suite
-DEPS_DIR="$DEPS_DIR" ./test.sh
+./test.sh
 ```
 
-## Host Runner (`host/` — `bhote`)
+## Bark vs. Bite (Enforcement)
 
-Standalone Rust launcher/wrapper depending only on public `crates.io` crates (**`zandbox = "0.2.0"`**, no private repo deps).
+A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable, reversible teeth** (it never silently `rm -rf`s files):
+
+- **Fail-closed launch (`bhote run`):** refuses to run if `zandbox < 0.2.0` or required kernel isolation (e.g., Landlock) is unavailable (unless `--best-effort` is passed).
+- **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
+- **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
+- **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
+- **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
+
+## Host Runner & Visual Reports (`host/` — `bhote`)
+
+Standalone Rust launcher, enforcer, and report renderer depending only on public `crates.io` crates (**`zandbox = "0.2.0"`** and **`noonoo = "0.21.0"`** with `default-features = false, features = ["std"]` — zero third-party deps inside `noonoo`).
+
+*(Why `noonoo` instead of `arniko`: `noonoo` renders HTML+CSS directly to SVG with zero external deps, whereas `arniko` `0.3.x` pulls `vello`/`bliss`/`winit` GPU UI crates.)*
 
 ```bash
 cargo build --release --manifest-path host/Cargo.toml
@@ -104,26 +122,34 @@ cargo test --manifest-path host/Cargo.toml
 # 1. Emit a strict profile with Crush (zero host caps)
 crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/my-app-data app < /dev/null > /tmp/my-app.json
 
-# 2. Run a command inside zandbox 0.2.0 (fail-closed by default)
-./host/target/release/bhote run --profile /tmp/my-app.json --allow-env API_KEY -- /path/to/app
+# 2. Run inside zandbox 0.2.0 with a 10s kill leash (fail-closed by default)
+./host/target/release/bhote run --profile /tmp/my-app.json --timeout-ms 10000 --allow-env API_KEY -- /path/to/app
 
 # 3. Install a SHA-256-pinned PATH shim (default: ~/.local/bin/<name>)
 ./host/target/release/bhote wrap my-app --profile /tmp/my-app.json -- /path/to/app
 
-# 4. Verify shim & target binary integrity against recorded baseline
-./host/target/release/bhote verify
+# 4. Verify shims and actively disarm (quarantine) tampered ones
+./host/target/release/bhote verify --disarm
+
+# 5. Quarantine & restore a flagged file
+./host/target/release/bhote quarantine /path/to/suspect --reason "high entropy payload"
+./host/target/release/bhote restore <quarantine-id>
+
+# 6. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
+./host/target/release/bhote report --input /tmp/scan.json \
+  --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
+  --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
 ```
 
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
-- **Tamper detection:** `wrap` pins the target executable's SHA-256 inside the shim and records the shim's own hash under `<bin-dir>/.bhote-wrap/<name>.json`.
 
 ## CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:
 
-- **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"`).
-- **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush` against pinned `glob`/`path`/`schema`/`semver` checkouts, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
-- **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out the four pinned registry capsule deps, and runs `./test.sh` (which requires `--fs-read-only` from `crush-ast` `#652`, not yet in the `v0.13.0` release tarball).
+- **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"` + `noonoo = "0.21.0"`).
+- **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
+- **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 

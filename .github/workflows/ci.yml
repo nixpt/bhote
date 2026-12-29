@@ -15,7 +15,7 @@ env:
 
 jobs:
   host:
-    name: Host runner (zandbox 0.2.0)
+    name: Host runner (zandbox 0.2.0 + noonoo 0.21.0)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,13 +45,12 @@ jobs:
           sha256: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
       - name: Check capsule manifest & capabilities with crush-pkg
         run: crush-pkg check --message-format json
-      - name: Run zero-cap profile_emit.crush via pinned deps
+      - name: Run zero-cap profile_emit.crush & compile check all capsules
         run: |
-          mkdir -p _deps
-          for r in glob-crush path-crush schema-crush semver-crush; do
-            git clone --depth 1 --branch v0.1.0 "https://github.com/nixpt/$r.git" "_deps/$r"
+          LIBS="-L src"
+          for d in "$HOME/.cache/crush-pkg/git/github.com"/*/*/src; do
+            [ -d "$d" ] && LIBS="$LIBS -L $d"
           done
-          LIBS="-L src -L _deps/glob-crush/src -L _deps/path-crush/src -L _deps/schema-crush/src -L _deps/semver-crush/src"
           crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush demo-app /var/lib/demo-app < /dev/null > /tmp/profile.json
           cat /tmp/profile.json
           python3 -c 'import json; d=json.load(open("/tmp/profile.json")); assert d["net_ns"] is True and d["readonly_root"] is True and d["min_zandbox_version"]=="0.2.0"'
@@ -77,11 +76,18 @@ jobs:
         with:
           repository: nixpt/buckets
           path: _deps/buckets
-      - name: Checkout pinned registry capsule dependencies
+      - name: Checkout locked dependencies from capsule.lock
         run: |
-          for r in glob-crush path-crush schema-crush semver-crush; do
-            git clone --depth 1 --branch v0.1.0 "https://github.com/nixpt/$r.git" "_deps/$r"
-          done
+          python3 - <<'PY'
+          import subprocess, tomllib
+          lock = tomllib.load(open("capsule.lock", "rb"))
+          for g in lock["git"]:
+              dest = f"_deps/{g['name']}"
+              subprocess.run(["git", "init", "-q", dest], check=True)
+              subprocess.run(["git", "-C", dest, "remote", "add", "origin", g["url"]], check=True)
+              subprocess.run(["git", "-C", dest, "fetch", "-q", "--depth", "1", "origin", g["rev"]], check=True)
+              subprocess.run(["git", "-C", dest, "checkout", "-q", "FETCH_HEAD"], check=True)
+          PY
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

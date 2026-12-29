@@ -1,0 +1,173 @@
+// bhote / src/report.crush
+// Pure-Crush report generator built on `crush-essentials` members:
+//   table (ASCII/box/markdown tables), template (XSS-safe HTML),
+//   csv (RFC 4180 export), and log (secret-redacted JSON lines).
+
+import table
+import template
+import csv
+import log
+
+@capabilities [fs.exists, fs.read]
+
+fn has_key(m, k) {
+    let ks = collections.keys(m);
+    let i = 0;
+    while i < len(ks) {
+        if ks[i] == k { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn field_or(m, k, fallback) {
+    if has_key(m, k) {
+        return m[k];
+    }
+    return fallback;
+}
+
+fn finding_rows(report) {
+    let findings = field_or(report, "findings", []);
+    let rows = [];
+    let i = 0;
+    while i < len(findings) {
+        let f = findings[i];
+        rows.push([conv.to_str(field_or(f, "severity", "")), conv.to_str(field_or(f, "kind", "")), conv.to_str(field_or(f, "path", "")), conv.to_str(field_or(f, "evidence", ""))]);
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn inventory_rows(report) {
+    let inv = field_or(report, "inventory", []);
+    let rows = [];
+    let i = 0;
+    while i < len(inv) {
+        let item = inv[i];
+        rows.push([conv.to_str(field_or(item, "path", "")), conv.to_str(field_or(item, "size", 0)), conv.to_str(field_or(item, "entropy_x100", 0)), conv.to_str(field_or(item, "sha256", ""))]);
+        i = i + 1;
+    }
+    return rows;
+}
+
+pub fn render_table(report, style) {
+    let ok = field_or(report, "ok", true);
+    let status = "PASS";
+    if !ok { status = "FAIL"; }
+    let headers = ["SEVERITY", "KIND", "PATH", "EVIDENCE"];
+    let rows = finding_rows(report);
+    let header_line = "bhote report: " + status + " (" + conv.to_str(len(rows)) + " findings)";
+    if len(rows) == 0 {
+        return header_line + "\nNo findings.";
+    }
+    return header_line + "\n" + table.table_render(headers, rows, style);
+}
+
+pub fn render_csv(report) {
+    let all_rows = [["severity", "kind", "path", "evidence"]];
+    let rows = finding_rows(report);
+    let i = 0;
+    while i < len(rows) {
+        all_rows.push(rows[i]);
+        i = i + 1;
+    }
+    return csv.csv_stringify(all_rows, ",");
+}
+
+pub fn render_ndjson(report) {
+    let lg = log.logger_new("bhote", "info", "json");
+    let findings = field_or(report, "findings", []);
+    if len(findings) == 0 {
+        let fields = {"ok": true, "finding_count": 0};
+        return log.log_format(lg, "info", "clean scan", fields);
+    }
+    let lines = [];
+    let i = 0;
+    while i < len(findings) {
+        let f = findings[i];
+        let sev = conv.to_str(field_or(f, "severity", "info"));
+        let lvl = "info";
+        if sev == "critical" || sev == "high" {
+            lvl = "error";
+        } else if sev == "medium" {
+            lvl = "warn";
+        }
+        lines.push(log.log_format(lg, lvl, conv.to_str(field_or(f, "kind", "finding")), f));
+        i = i + 1;
+    }
+    return str.join(lines, "\n");
+}
+
+pub fn render_html(report) {
+    let ok = field_or(report, "ok", true);
+    let status = "PASS";
+    let status_class = "pass";
+    if !ok {
+        status = "FAIL";
+        status_class = "fail";
+    }
+    let findings = field_or(report, "findings", []);
+    let inv = field_or(report, "inventory", []);
+    let ctx = {};
+    ctx["status"] = status;
+    ctx["status_class"] = status_class;
+    ctx["finding_count"] = len(findings);
+    ctx["files_scanned"] = field_or(report, "files_scanned", len(inv));
+    ctx["findings"] = findings;
+    ctx["has_findings"] = len(findings) > 0;
+    let tpl = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>bhote report — {{ status }}</title><style>body{font-family:sans-serif;background:#0b1021;color:#e2e8f0;margin:24px;}h1{color:#14b8a6;margin:0 0 8px 0;}.badge{display:inline-block;padding:4px 10px;border-radius:4px;font-weight:bold;color:#0b1021;}.pass{background:#10b981;}.fail{background:#ef4444;}table{width:100%;border-collapse:collapse;margin-top:16px;}th,td{border:1px solid #334155;padding:8px;text-align:left;font-size:13px;}th{background:#1e293b;color:#99f6e4;}</style></head><body><h1>bhote security report</h1><p><span class=\"badge {{ status_class }}\">{{ status }}</span> &nbsp; findings: {{ finding_count }} &nbsp; files: {{ files_scanned }}</p>{{#if has_findings}}<table><thead><tr><th>Severity</th><th>Kind</th><th>Path</th><th>Evidence</th></tr></thead><tbody>{{#each findings}}<tr><td>{{ severity }}</td><td>{{ kind }}</td><td>{{ path }}</td><td>{{ evidence }}</td></tr>{{/each}}</tbody></table>{{else}}<p>No findings reported.</p>{{/if}}</body></html>";
+    return template.template_render_html(tpl, ctx);
+}
+
+pub fn run_cli(args) {
+    let report_path = "";
+    let fmt = "table";
+    let strict = false;
+    let i = 0;
+    while i < len(args) {
+        let a = args[i];
+        if a == "--strict" {
+            strict = true;
+        } else if a == "--format" && i + 1 < len(args) {
+            i = i + 1;
+            fmt = args[i];
+        } else if report_path == "" {
+            report_path = a;
+        }
+        i = i + 1;
+    }
+    if report_path == "" {
+        let err = {"ok": false, "error": "usage: bhote report [--format table|markdown|ascii|csv|html|ndjson] [--strict] <report.json>"};
+        print(json.stringify(err));
+        return 1;
+    }
+    if fs.exists(report_path) == 0 {
+        let err = {"ok": false, "error": "report file not found", "path": report_path};
+        print(json.stringify(err));
+        return 1;
+    }
+    let raw = fs.read(report_path);
+    let report = json.parse(raw);
+    if fmt == "table" || fmt == "box" {
+        print(render_table(report, "box"));
+    } else if fmt == "markdown" || fmt == "md" {
+        print(render_table(report, "markdown"));
+    } else if fmt == "ascii" {
+        print(render_table(report, "ascii"));
+    } else if fmt == "csv" {
+        print(render_csv(report));
+    } else if fmt == "html" {
+        print(render_html(report));
+    } else if fmt == "ndjson" || fmt == "log" {
+        print(render_ndjson(report));
+    } else {
+        let err = {"ok": false, "error": "unknown format", "format": fmt};
+        print(json.stringify(err));
+        return 1;
+    }
+    if strict && !field_or(report, "ok", true) {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,11 @@
+// bhote / capsules/report.crush — read-only CLI wrapper over src/reporter.crush.
+import reporter
+
+@capabilities [fs.exists, fs.read]
+
+fn main() {
+    let code = reporter.run_cli(sys.args());
+    if code != 0 {
+        sys.exit(code);
+    }
+}
