@@ -153,3 +153,12 @@ Notes:
 - **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
 - **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 
+
+## Access classifier (`bhote classify`)
+Genuine vs malicious is context, not one signal. NDJSON access events in
+(`bhote.access_event.v1`: declared caps/purpose, lineage, egress after,
+fingerprint sweep count, hidden/obfuscated, canary hit), NDJSON verdicts
+out (`bhote.access_verdict.v1`: score 0-100, classification, reasons).
+Thresholds: <30 genuine, 30-69 suspicious, >=70 malicious; canary hit is
+decisive. `--fail-on malicious|suspicious|never` controls exit code.
+Fixtures: `fixtures/access_{genuine,malicious}.ndjson`.

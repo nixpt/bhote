@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod classify;
 mod quarantine;
 mod report;
 
@@ -124,6 +125,13 @@ enum Cmd {
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+    /// Classify access events (NDJSON in) genuine/suspicious/malicious.
+    Classify {
+        /// Input NDJSON file (default stdin).
+        #[arg(long)] input: Option<PathBuf>,
+        /// Exit 1 at/above: malicious|suspicious|never.
+        #[arg(long, default_value = "malicious")] fail_on: String,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -792,6 +800,7 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Classify { input, fail_on } => classify::cmd_classify(input, fail_on),
         Cmd::Report {
             input,
             format,
