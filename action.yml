@@ -1,0 +1,50 @@
+name: bhote diff-audit
+description: >-
+  Fail a PR whose diff weakens tests or sandbox guards (removed asserts,
+  skipped tests, sandbox_weakened, sensitive-file touches), using bhote's
+  zero-network Crush diff auditor.
+author: nixpt
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  base-ref:
+    description: Git ref to diff against (three-dot). Defaults to the PR base.
+    required: false
+    default: ${{ github.event.pull_request.base.sha }}
+  strict:
+    description: Exit 1 on high/critical findings (true) or report only (false).
+    required: false
+    default: "true"
+  crush-version:
+    description: Crush version installed via nixpt/setup-crush.
+    required: false
+    default: "0.13.0"
+  crush-sha256:
+    description: SHA-256 pin for the Crush tarball (setup-crush requires it).
+    required: false
+    default: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
+
+outputs:
+  report:
+    description: JSON findings report from diff_audit.crush.
+    value: ${{ steps.gate.outputs.report }}
+  exit-code:
+    description: Gate exit code (1 = high/critical findings in strict mode).
+    value: ${{ steps.gate.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: nixpt/setup-crush@v1
+      with:
+        version: ${{ inputs.crush-version }}
+        sha256: ${{ inputs.crush-sha256 }}
+    - id: gate
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base-ref }}
+        STRICT: ${{ inputs.strict }}
+        BHOTE_DIR: ${{ github.action_path }}
+      run: bash "$BHOTE_DIR/scripts/diff-audit-gate.sh"

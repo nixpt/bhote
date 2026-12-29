@@ -1,0 +1,22 @@
+name: bhote diff-audit (dogfood)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  diff-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Report-only on bhote itself: its fixtures intentionally contain
+      # sabotage patterns. Consumers should keep the strict default.
+      - uses: ./
+        with:
+          strict: "false"
