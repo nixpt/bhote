@@ -65,6 +65,7 @@ dependencies = [
  "anyhow",
  "clap",
  "noonoo",
+ "object",
  "serde",
  "serde_json",
  "sha2",
@@ -539,6 +540,15 @@ checksum = "738776f95adfb4100e01f4c7ba84f5f840f4996566bde3ee67915f42259e2631"
 dependencies = [
  "noonoo-dom",
  "noonoo-parse",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

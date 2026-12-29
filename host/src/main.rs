@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod inspect;
 mod quarantine;
 mod report;
 
@@ -124,6 +125,17 @@ enum Cmd {
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+    /// Parse a native binary (ELF/PE/Mach-O/COFF) with the `object` crate:
+    /// format, architecture, imports, sections, symbols, and disguise
+    /// findings (`hidden_elf`, `magic_mismatch`, `malformed_object`).
+    /// Exits 1 when a high/critical finding is present.
+    Inspect {
+        /// File to inspect.
+        path: PathBuf,
+        /// Output format: `json` (default, scanner-compatible findings) or `text`.
+        #[arg(long, default_value = "json")]
+        format: String,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -692,6 +704,16 @@ fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_inspect(path: PathBuf, format: String) -> Result<ExitCode> {
+    let report = inspect::inspect_file(&path)?;
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string(&report)?),
+        "text" => print!("{}", inspect::render_text(&report)),
+        other => bail!("unknown inspect format `{other}` (expected json|text)"),
+    }
+    Ok(if report.ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
 fn cmd_report(
     input: String,
     format: String,
@@ -792,6 +814,7 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::Inspect { path, format } => cmd_inspect(path, format),
         Cmd::Report {
             input,
             format,
