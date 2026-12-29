@@ -10,7 +10,8 @@
     exports: [main]
 }
 
-@capabilities [fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, crypto.sha256]
+// bytes.get and math.log are ambient in newer crush-ast, but required in @capabilities on v0.13.0.
+@capabilities [fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, crypto.sha256, bytes.get, math.log]
 
 fn add_finding(findings, kind, severity, path, evidence) {
     let item = {"kind": kind, "severity": severity, "path": path, "evidence": evidence};
