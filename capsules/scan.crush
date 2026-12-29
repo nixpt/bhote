@@ -1,0 +1,214 @@
+// bhote / capsules/scan.crush
+// Zero-network, read-only app-bundle inventory, entropy, magic-byte mismatch,
+// and static fingerprint/exfiltration scanner written in pure Crush.
+//
+// Grants needed:
+//   crush-run run --fs-read-only --fs-root <target> --crypto --max-steps 20000000 capsules/scan.crush
+
+@module {
+    purpose: "Inventory files, hash SHA-256, flag disguised high-entropy blobs, native addons, and fingerprint/exfil indicators"
+    exports: [main]
+}
+
+@capabilities [fs.is_dir, fs.is_file, fs.list, fs.read, fs.read_bytes, fs.stat, crypto.sha256]
+
+fn add_finding(findings, kind, severity, path, evidence) {
+    let item = {"kind": kind, "severity": severity, "path": path, "evidence": evidence};
+    findings.push(item);
+    return findings;
+}
+
+fn is_text_ext(p) {
+    let lp = str.to_lower(p);
+    if str.ends_with(lp, ".js") || str.ends_with(lp, ".mjs") || str.ends_with(lp, ".cjs") || str.ends_with(lp, ".ts") { return true; }
+    if str.ends_with(lp, ".json") || str.ends_with(lp, ".toml") || str.ends_with(lp, ".yaml") || str.ends_with(lp, ".yml") { return true; }
+    if str.ends_with(lp, ".txt") || str.ends_with(lp, ".md") || str.ends_with(lp, ".cfg") || str.ends_with(lp, ".ini") { return true; }
+    if str.ends_with(lp, ".py") || str.ends_with(lp, ".rs") || str.ends_with(lp, ".sh") || str.ends_with(lp, ".crush") { return true; }
+    if str.ends_with(lp, ".html") || str.ends_with(lp, ".css") || str.ends_with(lp, ".xml") { return true; }
+    return false;
+}
+
+fn is_native_ext(p) {
+    let lp = str.to_lower(p);
+    if str.ends_with(lp, ".so") || str.ends_with(lp, ".node") || str.ends_with(lp, ".dll") || str.ends_with(lp, ".dylib") { return true; }
+    return false;
+}
+
+fn has_elf_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 127 && bytes.get(b, 1) == 69 && bytes.get(b, 2) == 76 && bytes.get(b, 3) == 70;
+}
+
+fn has_pe_magic(b) {
+    if bytes.len(b) < 2 { return false; }
+    return bytes.get(b, 0) == 77 && bytes.get(b, 1) == 90;
+}
+
+fn has_zip_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 80 && bytes.get(b, 1) == 75 && bytes.get(b, 2) == 3 && bytes.get(b, 3) == 4;
+}
+
+fn has_png_magic(b) {
+    if bytes.len(b) < 4 { return false; }
+    return bytes.get(b, 0) == 137 && bytes.get(b, 1) == 80 && bytes.get(b, 2) == 78 && bytes.get(b, 3) == 71;
+}
+
+// Compute Shannon entropy * 100 over up to the first 4096 bytes.
+// High randomness (> 5.20 bits/byte) inside a text-like file strongly signals
+// packed/encrypted payloads without false-positiving PNG/ZIP/WASM assets.
+fn entropy_x100(b) {
+    let n = bytes.len(b);
+    if n == 0 { return 0; }
+    let sample = n;
+    if sample > 4096 {
+        sample = 4096;
+    }
+    let counts = [];
+    let c = 0;
+    while c < 256 {
+        counts.push(0);
+        c = c + 1;
+    }
+    let i = 0;
+    while i < sample {
+        let bv = bytes.get(b, i);
+        counts[bv] = counts[bv] + 1;
+        i = i + 1;
+    }
+    let h = 0.0;
+    let inv_n = 1.0 / sample;
+    let ln2 = math.log(2.0);
+    let k = 0;
+    while k < 256 {
+        let cnt = counts[k];
+        if cnt > 0 {
+            let p = cnt * inv_n;
+            h = h - p * (math.log(p) / ln2);
+        }
+        k = k + 1;
+    }
+    return math.round(h * 100.0);
+}
+
+fn scan_text_patterns(findings, rel, text) {
+    let lt = str.to_lower(text);
+    // Device fingerprint indicators
+    if str.contains(lt, "/etc/machine-id") || str.contains(lt, "dbus/machine-id") {
+        findings = add_finding(findings, "fingerprint_machine_id", "high", rel, "references machine-id path");
+    }
+    if str.contains(lt, "/sys/class/dmi") || str.contains(lt, "dmidecode") || str.contains(lt, "product_uuid") {
+        findings = add_finding(findings, "fingerprint_dmi", "high", rel, "references DMI/hardware serial API");
+    }
+    if str.contains(lt, "/dev/tpm") || str.contains(lt, "tpm2_") {
+        findings = add_finding(findings, "fingerprint_tpm", "high", rel, "references TPM device");
+    }
+    // Keystroke / input hooks
+    if str.contains(lt, "keylogger") || str.contains(lt, "evdev") || str.contains(lt, "xinput") || str.contains(lt, "cgeventtap") || str.contains(lt, "getasynckeystate") {
+        findings = add_finding(findings, "input_hook", "high", rel, "references low-level input/keystroke hook");
+    }
+    // Obfuscation / dynamic decode-exec
+    if str.contains(lt, "eval(") || str.contains(lt, "new function(") {
+        if str.contains(lt, "atob(") || str.contains(lt, "fromcharcode") || str.contains(lt, "base64") {
+            findings = add_finding(findings, "obfuscated_exec", "high", rel, "dynamic eval combined with decoding/base64");
+        }
+    }
+    // Remote-enable / outbound indicators (informational review flag)
+    if str.contains(lt, "https://") || str.contains(lt, "http://") || str.contains(lt, "wss://") {
+        if str.contains(lt, "telemetry") || str.contains(lt, "beacon") || str.contains(lt, "remote_enable") || str.contains(lt, "feature_flag") || str.contains(lt, "upload") {
+            findings = add_finding(findings, "remote_endpoint_hint", "medium", rel, "URL paired with telemetry/remote-enable keyword");
+        }
+    }
+    return findings;
+}
+
+fn should_skip_dir(name) {
+    if name == ".git" || name == "target" || name == "node_modules" { return true; }
+    return false;
+}
+
+fn collect_files(dir, out) {
+    let entries = fs.list(dir);
+    let i = 0;
+    while i < len(entries) {
+        let name = entries[i];
+        let full = name;
+        if dir != "." {
+            full = dir + "/" + name;
+        }
+        if fs.is_dir(full) == 1 {
+            if !should_skip_dir(name) {
+                out = collect_files(full, out);
+            }
+        } else if fs.is_file(full) == 1 {
+            out.push(full);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let files = collect_files(".", []);
+    let inventory = [];
+    let findings = [];
+    let max_bytes = 262144;
+
+    let i = 0;
+    while i < len(files) {
+        let rel = files[i];
+        let st = fs.stat(rel);
+        let size = st["size"];
+        let sha = "";
+        let ent = 0;
+        let text_like = is_text_ext(rel);
+
+        if is_native_ext(rel) {
+            findings = add_finding(findings, "native_addon", "medium", rel, "native binary extension (" + conv.to_str(size) + " bytes)");
+        }
+
+        if size <= max_bytes {
+            let b = fs.read_bytes(rel);
+            sha = crypto.sha256(b);
+            let is_elf = has_elf_magic(b);
+            let is_pe = has_pe_magic(b);
+            let is_zip = has_zip_magic(b);
+            let is_png = has_png_magic(b);
+
+            if text_like && (is_elf || is_pe || is_zip || is_png) {
+                findings = add_finding(findings, "magic_mismatch", "high", rel, "binary magic bytes inside text-like extension");
+            }
+            if is_elf && !is_native_ext(rel) {
+                findings = add_finding(findings, "hidden_elf", "high", rel, "ELF binary header without native extension");
+            }
+            if text_like && size >= 64 {
+                ent = entropy_x100(b);
+                if ent >= 585 {
+                    findings = add_finding(findings, "high_entropy_text", "high", rel, "entropy=" + conv.to_str(ent) + "/100 in text-like file");
+                }
+            }
+            if text_like && !is_elf && !is_pe && !is_zip && !is_png {
+                let txt = fs.read(rel);
+                findings = scan_text_patterns(findings, rel, txt);
+            }
+        } else {
+            findings = add_finding(findings, "oversized_skipped", "low", rel, "exceeded " + conv.to_str(max_bytes) + " byte inline limit");
+        }
+
+        let rec = {"path": rel, "size": size, "sha256": sha, "entropy_x100": ent};
+        inventory.push(rec);
+        i = i + 1;
+    }
+
+    let ok = true;
+    let j = 0;
+    while j < len(findings) {
+        let sev = findings[j]["severity"];
+        if sev == "high" || sev == "critical" {
+            ok = false;
+        }
+        j = j + 1;
+    }
+    let report = {"ok": ok, "files_scanned": len(inventory), "finding_count": len(findings), "findings": findings, "inventory": inventory};
+    print(json.stringify(report));
+}

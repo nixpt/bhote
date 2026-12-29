@@ -1,0 +1,632 @@
+//! bhote — fail-closed `zandbox` (>= 0.2.0) launcher and PATH-shim wrapper.
+//!
+//! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
+//! `capsules/profile_emit.crush` and enforces them without private repo deps.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use zandbox::{Profile, Seccomp, SeccompAction, SeccompProfile};
+
+const SCHEMA_V1: &str = "bhote.zandbox_profile.v1";
+const SHIM_MARKER: &str = "# bhote-managed-shim v1";
+
+#[derive(Parser)]
+#[command(name = "bhote", version, about = "Fail-closed zandbox launcher & wrapper")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run a command inside a strict zandbox profile.
+    Run {
+        /// Path to a bhote.zandbox_profile.v1 JSON file.
+        #[arg(long)]
+        profile: PathBuf,
+        /// Optional SHA-256 hex digest pinned for the target executable.
+        #[arg(long)]
+        verify_sha256: Option<String>,
+        /// Pass through an environment variable from the caller (repeatable).
+        #[arg(long)]
+        allow_env: Vec<String>,
+        /// Add a read-write Landlock directory (repeatable).
+        #[arg(long)]
+        allow_rw: Vec<PathBuf>,
+        /// Add a read-only Landlock path and disable readonly_root("/") so
+        /// deny_read paths are truly inaccessible (repeatable).
+        #[arg(long)]
+        allow_ro: Vec<PathBuf>,
+        /// Delegated cgroup v2 parent directory (or set BHOTE_CGROUP_PARENT).
+        #[arg(long)]
+        cgroup_parent: Option<PathBuf>,
+        /// Explicit opt-out: keep host network namespace instead of net_ns.
+        #[arg(long)]
+        no_net_ns: bool,
+        /// Non-strict mode: allow kernel features missing on this host
+        /// (off by default — fail closed).
+        #[arg(long)]
+        best_effort: bool,
+        /// Target program and arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Install an auditable PATH shim that runs a binary through `bhote run`
+    /// with its SHA-256 baseline pinned.
+    Wrap {
+        /// Shim command name (e.g. `my-app` or `my-tool`).
+        name: String,
+        /// Path to a bhote.zandbox_profile.v1 JSON file.
+        #[arg(long)]
+        profile: PathBuf,
+        /// Directory where the shim is written (default: ~/.local/bin).
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Pass through an environment variable (repeatable).
+        #[arg(long)]
+        allow_env: Vec<String>,
+        /// Add a read-write Landlock directory (repeatable).
+        #[arg(long)]
+        allow_rw: Vec<PathBuf>,
+        /// Add a read-only Landlock path (repeatable).
+        #[arg(long)]
+        allow_ro: Vec<PathBuf>,
+        /// Overwrite an existing file at <bin-dir>/<name>.
+        #[arg(long)]
+        force: bool,
+        /// Target executable path (absolute or resolved on PATH).
+        #[arg(last = true, required = true)]
+        target: Vec<String>,
+    },
+    /// Verify wrapped shims and pinned target binary SHA-256 hashes.
+    Verify {
+        /// Specific shim name to check (omit to check all).
+        name: Option<String>,
+        /// Directory containing shims (default: ~/.local/bin).
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProfileSpec {
+    schema: String,
+    #[serde(default)]
+    min_zandbox_version: String,
+    target: String,
+    #[serde(default)]
+    net_ns: bool,
+    #[serde(default)]
+    readonly_root: bool,
+    #[serde(default)]
+    allow_read: Vec<PathBuf>,
+    #[serde(default)]
+    allow_write: Vec<PathBuf>,
+    #[serde(default)]
+    deny_read: Vec<PathBuf>,
+    #[serde(default = "default_seccomp")]
+    seccomp: String,
+    #[serde(default)]
+    namespaces: Vec<String>,
+    #[serde(default)]
+    env_clear: bool,
+    #[serde(default = "default_path_env")]
+    path_env: String,
+    #[serde(default)]
+    cgroup: Option<CgroupSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CgroupSpec {
+    pids_max: Option<u64>,
+    memory_max_mb: Option<u64>,
+    cpu_quota_pct: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WrapRecord {
+    name: String,
+    shim_path: PathBuf,
+    shim_sha256: String,
+    target_path: PathBuf,
+    target_sha256: String,
+    profile_path: PathBuf,
+}
+
+fn default_seccomp() -> String {
+    "default".to_string()
+}
+
+fn default_path_env() -> String {
+    "/usr/local/bin:/usr/bin:/bin".to_string()
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_executable(name: &str) -> Result<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() || name.contains('/') {
+        return p
+            .canonicalize()
+            .with_context(|| format!("resolve executable `{name}`"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand
+                    .canonicalize()
+                    .with_context(|| format!("resolve executable `{}`", cand.display()));
+            }
+        }
+    }
+    bail!("executable `{name}` not found on PATH");
+}
+
+fn default_bin_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set; pass --bin-dir")?;
+    Ok(PathBuf::from(home).join(".local/bin"))
+}
+
+fn state_dir_for(bin_dir: &Path) -> PathBuf {
+    bin_dir.join(".bhote-wrap")
+}
+
+fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
+    let raw = fs::read_to_string(path).with_context(|| format!("read profile {}", path.display()))?;
+    let spec: ProfileSpec =
+        serde_json::from_str(&raw).with_context(|| format!("parse profile {}", path.display()))?;
+    if spec.schema != SCHEMA_V1 {
+        bail!("unsupported profile schema `{}` (expected `{SCHEMA_V1}`)", spec.schema);
+    }
+    if !spec.min_zandbox_version.is_empty() && !zandbox_version_ok(&spec.min_zandbox_version) {
+        bail!(
+            "profile requires zandbox >= {}, this binary embeds 0.2.0",
+            spec.min_zandbox_version
+        );
+    }
+    Ok(spec)
+}
+
+fn zandbox_version_ok(min: &str) -> bool {
+    let parse = |s: &str| -> Option<(u32, u32, u32)> {
+        let mut it = s.trim().split('.');
+        Some((
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+        ))
+    };
+    match parse(min) {
+        Some(req) => (0, 2, 0) >= req,
+        None => false,
+    }
+}
+
+fn has_ns(spec: &ProfileSpec, name: &str) -> bool {
+    spec.namespaces.is_empty() || spec.namespaces.iter().any(|n| n == name)
+}
+
+fn build_zandbox_profile(
+    spec: &ProfileSpec,
+    allow_env: &[String],
+    allow_rw: &[PathBuf],
+    allow_ro: &[PathBuf],
+    cgroup_parent: Option<&Path>,
+    no_net_ns: bool,
+    best_effort: bool,
+) -> Result<Profile> {
+    let mut p = Profile::new()
+        .strict(!best_effort)
+        .user_ns(has_ns(spec, "user"))
+        .mount_ns(has_ns(spec, "mount"))
+        .pid_ns(has_ns(spec, "pid"))
+        .ipc_ns(has_ns(spec, "ipc"))
+        .uts_ns(has_ns(spec, "uts"))
+        .net_ns(spec.net_ns && !no_net_ns)
+        .drop_capabilities([]);
+
+    // Landlock: if explicit allow_ro paths are given, use strict allowlist mode
+    // instead of readonly_root("/") so deny_read paths stay truly blocked.
+    if !allow_ro.is_empty() || !spec.allow_read.is_empty() {
+        for r in &spec.allow_read {
+            if r.exists() {
+                p = p.allow_read(r);
+            }
+        }
+        for r in allow_ro {
+            p = p.allow_read(r);
+        }
+    } else if spec.readonly_root {
+        if !spec.deny_read.is_empty() {
+            eprintln!(
+                "bhote: note: profile `{}` uses readonly_root with deny_read; Landlock cannot subtract paths under `/`. Pass --allow-ro paths for strict read denial.",
+                spec.target
+            );
+        }
+        p = p.readonly_root(true);
+    }
+
+    for w in &spec.allow_write {
+        if w.exists() {
+            p = p.allow_write(w);
+        }
+    }
+    for w in allow_rw {
+        p = p.allow_write(w);
+    }
+
+    match spec.seccomp.as_str() {
+        "off" | "none" => {}
+        "application" => {
+            p = p.seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
+        }
+        "default" | "" => {
+            p = p.seccomp(Seccomp::new(SeccompProfile::Default).action(SeccompAction::Errno(1)));
+        }
+        other => bail!("unknown seccomp mode `{other}` (expected default, application, or off)"),
+    }
+
+    if spec.env_clear {
+        p = p.env_clear().env("PATH", &spec.path_env);
+        for key in allow_env {
+            if let Some(val) = std::env::var_os(key) {
+                p = p.env(key, val);
+            }
+        }
+    }
+
+    let cg_parent = cgroup_parent
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("BHOTE_CGROUP_PARENT").map(PathBuf::from));
+    if let (Some(parent), Some(cg)) = (cg_parent, &spec.cgroup) {
+        p = p.cgroup_parent(parent);
+        if let Some(pids) = cg.pids_max {
+            p = p.pids_max(pids);
+        }
+        if let Some(mb) = cg.memory_max_mb {
+            p = p.memory_max(mb.saturating_mul(1024 * 1024));
+        }
+        if let Some(cpu) = cg.cpu_quota_pct {
+            p = p.cpu_percent(cpu);
+        }
+    }
+
+    Ok(p)
+}
+
+fn sh_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn render_shim(
+    bhote_exe: &Path,
+    profile_path: &Path,
+    target_path: &Path,
+    target_sha256: &str,
+    allow_env: &[String],
+    allow_rw: &[PathBuf],
+    allow_ro: &[PathBuf],
+) -> String {
+    let mut args = vec![
+        sh_quote(&bhote_exe.to_string_lossy()),
+        "run".to_string(),
+        "--profile".to_string(),
+        sh_quote(&profile_path.to_string_lossy()),
+        "--verify-sha256".to_string(),
+        sh_quote(target_sha256),
+    ];
+    for e in allow_env {
+        args.push("--allow-env".to_string());
+        args.push(sh_quote(e));
+    }
+    for d in allow_rw {
+        args.push("--allow-rw".to_string());
+        args.push(sh_quote(&d.to_string_lossy()));
+    }
+    for d in allow_ro {
+        args.push("--allow-ro".to_string());
+        args.push(sh_quote(&d.to_string_lossy()));
+    }
+    args.push("--".to_string());
+    args.push(sh_quote(&target_path.to_string_lossy()));
+    args.push("\"$@\"".to_string());
+    format!("#!/bin/sh\n{SHIM_MARKER}\nexec {}\n", args.join(" "))
+}
+
+fn cmd_run(
+    profile: PathBuf,
+    verify_sha256: Option<String>,
+    allow_env: Vec<String>,
+    allow_rw: Vec<PathBuf>,
+    allow_ro: Vec<PathBuf>,
+    cgroup_parent: Option<PathBuf>,
+    no_net_ns: bool,
+    best_effort: bool,
+    command: Vec<String>,
+) -> Result<ExitCode> {
+    let spec = load_profile_spec(&profile)?;
+    let exe = resolve_executable(&command[0])?;
+
+    if let Some(expected) = verify_sha256 {
+        let actual = sha256_file(&exe)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            bail!(
+                "binary integrity check failed for {}: expected {}, got {}",
+                exe.display(),
+                expected.trim(),
+                actual
+            );
+        }
+    }
+
+    let zprofile = build_zandbox_profile(
+        &spec,
+        &allow_env,
+        &allow_rw,
+        &allow_ro,
+        cgroup_parent.as_deref(),
+        no_net_ns,
+        best_effort,
+    )?;
+
+    let status = zandbox::Command::new(&exe, zprofile)
+        .args(&command[1..])
+        .status()
+        .map_err(|e| anyhow::anyhow!("zandbox failed closed for {}: {e}", exe.display()))?;
+
+    let code = status.code().unwrap_or(1);
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_wrap(
+    name: String,
+    profile: PathBuf,
+    bin_dir: Option<PathBuf>,
+    allow_env: Vec<String>,
+    allow_rw: Vec<PathBuf>,
+    allow_ro: Vec<PathBuf>,
+    force: bool,
+    target: Vec<String>,
+) -> Result<ExitCode> {
+    if name.contains('/') || name.is_empty() {
+        bail!("invalid shim name `{name}`");
+    }
+    let abs_profile = profile
+        .canonicalize()
+        .with_context(|| format!("resolve profile {}", profile.display()))?;
+    let _ = load_profile_spec(&abs_profile)?;
+
+    let target_exe = resolve_executable(&target[0])?;
+    let target_sha = sha256_file(&target_exe)?;
+    let bhote_exe = std::env::current_exe()
+        .context("locate bhote executable")?
+        .canonicalize()?;
+
+    let dir = match bin_dir {
+        Some(d) => d,
+        None => default_bin_dir()?,
+    };
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let shim_path = dir.join(&name);
+
+    if shim_path.exists() && !force {
+        let existing = fs::read_to_string(&shim_path).unwrap_or_default();
+        if !existing.contains(SHIM_MARKER) {
+            bail!(
+                "refusing to overwrite non-bhote file {} (pass --force)",
+                shim_path.display()
+            );
+        }
+    }
+
+    let script = render_shim(
+        &bhote_exe,
+        &abs_profile,
+        &target_exe,
+        &target_sha,
+        &allow_env,
+        &allow_rw,
+        &allow_ro,
+    );
+    fs::write(&shim_path, &script).with_context(|| format!("write {}", shim_path.display()))?;
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))?;
+    let shim_sha = sha256_file(&shim_path)?;
+
+    let sdir = state_dir_for(&dir);
+    fs::create_dir_all(&sdir)?;
+    let rec = WrapRecord {
+        name: name.clone(),
+        shim_path: shim_path.clone(),
+        shim_sha256: shim_sha,
+        target_path: target_exe,
+        target_sha256: target_sha,
+        profile_path: abs_profile,
+    };
+    let rec_path = sdir.join(format!("{name}.json"));
+    fs::write(&rec_path, serde_json::to_string_pretty(&rec)?)?;
+    println!("{}", serde_json::to_string(&rec)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_verify(name: Option<String>, bin_dir: Option<PathBuf>) -> Result<ExitCode> {
+    let dir = match bin_dir {
+        Some(d) => d,
+        None => default_bin_dir()?,
+    };
+    let sdir = state_dir_for(&dir);
+    let mut records = Vec::new();
+    if let Some(n) = name {
+        records.push(sdir.join(format!("{n}.json")));
+    } else if sdir.is_dir() {
+        for entry in fs::read_dir(&sdir)? {
+            let p = entry?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                records.push(p);
+            }
+        }
+        records.sort();
+    }
+
+    let mut findings = Vec::new();
+    for rp in &records {
+        let raw = fs::read_to_string(rp)?;
+        let rec: WrapRecord = serde_json::from_str(&raw)?;
+        if !rec.shim_path.exists() {
+            findings.push(serde_json::json!({
+                "kind": "shim_missing",
+                "severity": "critical",
+                "path": rec.shim_path,
+                "evidence": format!("wrapped shim `{}` missing", rec.name),
+            }));
+        } else {
+            let cur_shim_sha = sha256_file(&rec.shim_path)?;
+            if cur_shim_sha != rec.shim_sha256 {
+                findings.push(serde_json::json!({
+                    "kind": "shim_modified",
+                    "severity": "critical",
+                    "path": rec.shim_path,
+                    "evidence": format!("expected {expected}, got {cur_shim_sha}", expected = rec.shim_sha256),
+                }));
+            }
+        }
+        if !rec.target_path.exists() {
+            findings.push(serde_json::json!({
+                "kind": "target_missing",
+                "severity": "high",
+                "path": rec.target_path,
+                "evidence": format!("wrapped target `{}` missing", rec.name),
+            }));
+        } else {
+            let cur_target_sha = sha256_file(&rec.target_path)?;
+            if cur_target_sha != rec.target_sha256 {
+                findings.push(serde_json::json!({
+                    "kind": "target_drifted",
+                    "severity": "high",
+                    "path": rec.target_path,
+                    "evidence": format!("expected {expected}, got {cur_target_sha}", expected = rec.target_sha256),
+                }));
+            }
+        }
+    }
+
+    let ok = findings.is_empty();
+    let out = serde_json::json!({
+        "ok": ok,
+        "checked": records.len(),
+        "findings": findings,
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Cmd::Run {
+            profile,
+            verify_sha256,
+            allow_env,
+            allow_rw,
+            allow_ro,
+            cgroup_parent,
+            no_net_ns,
+            best_effort,
+            command,
+        } => cmd_run(
+            profile,
+            verify_sha256,
+            allow_env,
+            allow_rw,
+            allow_ro,
+            cgroup_parent,
+            no_net_ns,
+            best_effort,
+            command,
+        ),
+        Cmd::Wrap {
+            name,
+            profile,
+            bin_dir,
+            allow_env,
+            allow_rw,
+            allow_ro,
+            force,
+            target,
+        } => cmd_wrap(name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target),
+        Cmd::Verify { name, bin_dir } => cmd_verify(name, bin_dir),
+    };
+    match res {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("bhote: {err:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zandbox_version_gate() {
+        assert!(zandbox_version_ok("0.2.0"));
+        assert!(zandbox_version_ok("0.1.0"));
+        assert!(!zandbox_version_ok("0.3.0"));
+        assert!(!zandbox_version_ok("1.0.0"));
+        assert!(!zandbox_version_ok("bad"));
+    }
+
+    #[test]
+    fn sh_quote_escapes_single_quotes() {
+        assert_eq!(sh_quote("/tmp/a'b c"), "'/tmp/a'\\''b c'");
+    }
+
+    #[test]
+    fn parses_profile_emit_output() {
+        let json = r#"{"schema":"bhote.zandbox_profile.v1","min_zandbox_version":"0.2.0","advisory_avoid":"GHSA-3f3h-pqxc-9g5q","target":"demo-app","mode":"app","net_ns":true,"egress_mode":"isolated","allow_egress":[],"readonly_root":true,"allow_write":["/tmp"],"deny_read":["/etc/machine-id"],"seccomp":"default","drop_capabilities":[],"namespaces":["pid","ipc","uts","user","mount","net"],"env_clear":true,"path_env":"/usr/local/bin:/usr/bin:/bin","cgroup":{"pids_max":128,"memory_max_mb":512,"cpu_quota_pct":100}}"#;
+        let spec: ProfileSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(spec.schema, SCHEMA_V1);
+        assert!(spec.net_ns);
+        assert!(spec.readonly_root);
+        let p = build_zandbox_profile(&spec, &[], &[], &[], None, false, false).unwrap();
+        assert!(p.is_strict());
+    }
+}

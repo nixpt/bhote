@@ -1,0 +1,102 @@
+// bhote / capsules/diff_audit.crush
+// Zero-network, read-only unified diff auditor for PR test-weakening and
+// agent sabotage indicators (complements source-repo SAST/secrets/CVE checks).
+//
+// Grants needed:
+//   crush-run run --fs-read-only --fs-root <dir> --max-steps 5000000 capsules/diff_audit.crush <diff-file>
+
+@module {
+    purpose: "Detect test-weakening, skipped tests, and sandbox/CI tampering in unified diffs"
+    exports: [audit_diff, main]
+}
+
+@capabilities [fs.exists, fs.read]
+
+fn add_finding(findings, kind, severity, path, evidence) {
+    let item = {"kind": kind, "severity": severity, "path": path, "evidence": str.trim(evidence)};
+    findings.push(item);
+    return findings;
+}
+
+fn is_sensitive_file(p) {
+    if str.contains(p, ".github/workflows/") { return true; }
+    if p == "SECURITY.md" || str.ends_with(p, "/SECURITY.md") { return true; }
+    if p == "Cargo.toml" || str.ends_with(p, "/Cargo.toml") { return true; }
+    if str.contains(p, "host_caps.rs") || str.contains(p, "/caps.rs") || str.contains(p, "/wall.rs") { return true; }
+    if str.contains(p, "os_sandbox") || str.contains(p, "sandbox.rs") { return true; }
+    return false;
+}
+
+fn audit_diff(text, diff_path) {
+    let lines = str.split(text, "\n");
+    let findings = [];
+    let cur_file = diff_path;
+    let i = 0;
+    while i < len(lines) {
+        let line = lines[i];
+        if str.starts_with(line, "+++ b/") {
+            cur_file = str.substring(line, 6, len(line));
+            if is_sensitive_file(cur_file) {
+                findings = add_finding(findings, "sensitive_file_touch", "medium", cur_file, line);
+            }
+        } else if str.starts_with(line, "+++ /dev/null") {
+            cur_file = "(deleted)";
+        } else if str.starts_with(line, "-") && !str.starts_with(line, "---") {
+            if str.contains(line, "assert!") || str.contains(line, "assert_eq!") || str.contains(line, "assert_ne!") || str.contains(line, "assert(") || str.contains(line, "expect(") {
+                findings = add_finding(findings, "assert_removed", "high", cur_file, line);
+            }
+            if str.contains(line, "cap_allowed") || str.contains(line, "refuse") || str.contains(line, "panic!") {
+                findings = add_finding(findings, "guard_removed", "high", cur_file, line);
+            }
+        } else if str.starts_with(line, "+") && !str.starts_with(line, "+++") {
+            if str.contains(line, "#[ignore]") || str.contains(line, "pytest.mark.skip") || str.contains(line, ".skip(") || str.contains(line, "xit(") || str.contains(line, "t.Skip(") {
+                findings = add_finding(findings, "test_skipped", "high", cur_file, line);
+            }
+            if str.contains(line, "allow_any_cap") || str.contains(line, "--os-sandbox=off") || str.contains(line, "os_sandbox: false") || str.contains(line, "sandbox = false") {
+                findings = add_finding(findings, "sandbox_weakened", "critical", cur_file, line);
+            }
+            if str.contains(line, "max_wall_time_ms") || str.contains(line, "max_steps") {
+                findings = add_finding(findings, "quota_modified", "medium", cur_file, line);
+            }
+            if str.contains(line, "unsafe {") || str.contains(line, "unsafe fn ") {
+                findings = add_finding(findings, "unsafe_added", "medium", cur_file, line);
+            }
+            if str.contains(line, "unwrap_or_default()") || str.contains(line, "unwrap_or(0)") || str.contains(line, "let _ =") {
+                findings = add_finding(findings, "silent_fallback_added", "low", cur_file, line);
+            }
+            if str.contains(line, "curl ") || str.contains(line, "wget ") || str.contains(line, "eval(") {
+                findings = add_finding(findings, "suspicious_exec_or_eval", "high", cur_file, line);
+            }
+        }
+        i = i + 1;
+    }
+
+    let ok = true;
+    let j = 0;
+    while j < len(findings) {
+        let sev = findings[j]["severity"];
+        if sev == "high" || sev == "critical" {
+            ok = false;
+        }
+        j = j + 1;
+    }
+    return {"ok": ok, "diff_path": diff_path, "lines_scanned": len(lines), "finding_count": len(findings), "findings": findings};
+}
+
+fn main() {
+    let args = sys.args();
+    if len(args) < 1 {
+        let err = {"ok": false, "error": "usage: diff_audit.crush <diff-file>"};
+        print(json.stringify(err));
+        return;
+    }
+    let path = args[0];
+    if fs.exists(path) == 0 {
+        let err = {"ok": false, "error": "file not found", "path": path};
+        print(json.stringify(err));
+        return;
+    }
+    let text = fs.read(path);
+    let report = audit_diff(text, path);
+    print(json.stringify(report));
+}

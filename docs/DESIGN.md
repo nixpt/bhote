@@ -1,0 +1,79 @@
+# bhote — Design
+
+Date: 2026-12-29. Named after the **Bhote Kukur** (Himalayan Sheepdog).
+
+## Threat Model
+Any trusted or third-party app, desktop/Electron bundle, browser/editor extension,
+CLI package, or AI-agent PR can ship:
+- hidden or encrypted payloads activated remotely,
+- silent device fingerprinting (TPM, `machine-id`, DMI, serials, keystroke hooks),
+- unauthorized outbound exfiltration,
+- agent/contributor sabotage (deleted assertions, skip markers, silent fallbacks,
+  weakened sandbox/capability flags, CI/manifest edits).
+
+## Core Principle: Crush Decides, Host Enforces
+- Scanners run as **zero-network, read-only Crush capsules** (`--fs-read-only --fs-root <target>`).
+- Host enforcement (namespaces, Landlock, seccomp, cgroups, kill-without-delete)
+  stays on the Rust host side behind explicit declared capabilities, reusing
+  `crush-ast` PR `#757`'s `os_sandbox` seam (`zandbox` / `bwrap`) rather than
+  duplicating a second sandbox wrapper.
+- Every finding uses the inspectable shape:
+  `{ "ok": bool, "findings": [{ "kind", "severity", "path", "evidence" }] }`.
+
+## Layers
+
+1. **Inventory & Entropy (`capsules/scan.crush`)**
+   - Recursively walks `--fs-root`, hashes files via `crypto.sha256(fs.read_bytes(...))`.
+   - Checks magic bytes (ELF, Mach-O, PE, PNG, JPEG, GIF, ZIP, WASM, PDF) vs file extension.
+   - Flags **high Shannon entropy inside text-like extensions** (`.js`, `.json`, `.txt`, `.py`, `.rs`, `.crush`, `.toml`, `.sh`) to avoid false positives on PNG/WASM/ZIP assets.
+   - Flags native executable/addon files (`.so`, `.node`, `.dll`, `.dylib`, ELF magic).
+   - Baseline drift comparison (new/modified/missing files vs. signed manifest).
+
+2. **Static Scan (`capsules/scan.crush`)**
+   - Scans text/script/manifest files for:
+     - Fingerprint indicators: `/etc/machine-id`, `/var/lib/dbus/machine-id`, `/sys/class/dmi`, `/dev/tpm`, `dmidecode`, `product_uuid`
+     - Input/keystroke hooks: `keylogger`, `evdev`, `xinput`, `CGEventTap`, `GetAsyncKeyState`
+     - Obfuscation / remote-eval: `eval(`, `new Function(`, `atob(`, `Buffer.from(`, `base64`
+     - Outbound / remote-enable indicators: `https://`, `http://`, `wss://`, `ws://`, `fetch(`, `XMLHttpRequest`, `curl `
+
+3. **Egress Guard (next slice)**
+   - Wrap app in `zandbox` `net_ns: true` (no route = exfiltration impossible).
+   - Allowlist mode: `net_ns` + veth gateway + tiny host-side HTTP CONNECT / TLS-SNI
+     domain proxy (since `nftables` filters IPs/CIDRs, not rotating CDN hostnames).
+   - Log every connection with `{ process, domain, ip, bytes_out, allowed }`.
+
+4. **Runtime Watch (optional privileged host daemon seam)**
+   - Use **Landlock deny-by-default** (`--allow-ro` allowlist mode) for paths apps
+     should never read (`/etc/machine-id`, `/sys/class/dmi`, `/dev/tpm*`,
+     `~/.ssh`, `~/.aws`).
+   - Any privileged host-side eBPF watcher stays outside the zero-cap Crush
+     scanner and integrates via NDJSON event/finding streams (e.g., draining BPF
+     ring-buffer events into a per-PID one-shot threshold policy for sensitive
+     opens, outbound bytes, and exec bursts).
+
+5. **PR Diff Audit (`capsules/diff_audit.crush`)**
+   - Zero-network, read-only unified diff scanner complementing source-repo
+     SAST/secrets/CVE checks.
+   - Flags deleted assertions, added skip/ignore markers, capability/quota/sandbox
+     weakenings (`allow_any_cap`, `max_wall_time_ms`, `--os-sandbox=off`, `unsafe`),
+     and sensitive file edits (`.github/workflows/`, `Cargo.toml`, `SECURITY.md`).
+   - Findings are emitted as **review flags** with line context so legitimate
+     test refactors are never blindly blocked.
+
+6. **Quarantine (host-side)**
+   - Kill process group + revoke egress + preserve report. Never auto-delete.
+
+## Enforcement Profile (`zandbox >= 0.2.0`)
+Strict fail-closed defaults emitted by `capsules/profile_emit.crush` and enforced
+by `host/` (`bhote`):
+- `net_ns: true` (default-off; domain allowlist uses host proxy)
+- `readonly_root: true`, `allow_write: [app_data_dir]` (or explicit `allow_read`
+  allowlist via `--allow-ro` so `deny_read` paths stay strictly blocked under Landlock)
+- `deny_read: ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi", "/dev/tpm0", "/dev/tpmrm0"]`
+- `seccomp: "default"`, `drop_capabilities: []`
+- `namespaces: ["pid", "ipc", "uts", "user", "mount", "net"]`
+- `env_clear: true`, explicit `PATH`
+- `cgroup`: bounded `pids_max`, `memory_max_mb`, `cpu_quota_pct`
+
+**Warning:** `zandbox` `0.1.x` has `GHSA-3f3h-pqxc-9g5q` (fd inheritance).
+Always pin `zandbox >= 0.2.0` (`bhote-host` enforces this gate).
