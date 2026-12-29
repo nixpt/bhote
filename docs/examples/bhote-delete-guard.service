@@ -1,0 +1,16 @@
+[Unit]
+Description=bhote mass-delete guard (kill destructive agents on delete bursts)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bhote delete-guard watch
+Restart=on-failure
+RestartSec=5
+# Environment=HALT_THRESHOLD=60
+# Environment=HALT_WINDOW=10
+# Environment=MDG_COOLDOWN=30
+# Environment=MDG_DRY_RUN=1
+
+[Install]
+WantedBy=default.target

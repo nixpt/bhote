@@ -106,6 +106,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Fail-closed launch (`bhote run`):** refuses to run if `zandbox < 0.2.0` or required kernel isolation (e.g., Landlock) is unavailable (unless `--best-effort` is passed).
 - **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
 - **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
+- **Mass-delete guard (`bhote delete-guard watch|status`):** inotify delete-burst detection over `$HOME` (default >60 deletes/10s, battle-tuned EXCLUDE for package/build/agent churn), culprit attribution via `/proc` directory-fd holders, classify human/scope/tree/self, SIGKILL only the culprit (never human/root), HOME-wide no-culprit kill-list net, cooldown, dry-run, NDJSON alarms. Systemd user unit: `docs/examples/bhote-delete-guard.service`.
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
