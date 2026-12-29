@@ -143,6 +143,7 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
+- **Egress allowlist:** `egress_mode: "proxy_allowlist"` + `allow_egress: ["api.example.com"]` profiles are validated by the host, and `bhote egress-proxy --allow api.example.com` runs the tested CONNECT proxy — but `bhote run` refuses to launch allowlist profiles until the veth wiring lands (fail closed; see [`docs/EGRESS.md`](docs/EGRESS.md)).
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
 
 ## CI

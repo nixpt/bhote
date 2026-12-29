@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod egress;
 mod quarantine;
 mod report;
 
@@ -22,7 +23,11 @@ const SCHEMA_V1: &str = "bhote.zandbox_profile.v1";
 const SHIM_MARKER: &str = "# bhote-managed-shim v1";
 
 #[derive(Parser)]
-#[command(name = "bhote", version, about = "Fail-closed zandbox launcher, enforcer & report generator")]
+#[command(
+    name = "bhote",
+    version,
+    about = "Fail-closed zandbox launcher, enforcer & report generator"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -125,6 +130,19 @@ enum Cmd {
         #[arg(long)]
         vault: Option<PathBuf>,
     },
+    /// Run the host-side HTTP CONNECT egress allowlist proxy (standalone;
+    /// see docs/EGRESS.md — `run` does not wire it into the net namespace yet).
+    EgressProxy {
+        /// Allowlisted destination host[:port] or *.domain[:port] (repeatable, required).
+        #[arg(long, required = true)]
+        allow: Vec<String>,
+        /// Listen address for CONNECT requests.
+        #[arg(long, default_value = "127.0.0.1:3128")]
+        listen: String,
+        /// Exit after handling this many connections (tests / one-shot gates).
+        #[arg(long)]
+        max_connections: Option<u64>,
+    },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
         /// Path to JSON report file (or `-` for stdin).
@@ -159,6 +177,10 @@ struct ProfileSpec {
     target: String,
     #[serde(default)]
     net_ns: bool,
+    #[serde(default = "default_egress_mode")]
+    egress_mode: String,
+    #[serde(default)]
+    allow_egress: Vec<String>,
     #[serde(default)]
     readonly_root: bool,
     #[serde(default)]
@@ -194,6 +216,10 @@ struct WrapRecord {
     target_path: PathBuf,
     target_sha256: String,
     profile_path: PathBuf,
+}
+
+fn default_egress_mode() -> String {
+    "isolated".to_string()
 }
 
 fn default_seccomp() -> String {
@@ -254,11 +280,15 @@ fn state_dir_for(bin_dir: &Path) -> PathBuf {
 }
 
 fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
-    let raw = fs::read_to_string(path).with_context(|| format!("read profile {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("read profile {}", path.display()))?;
     let spec: ProfileSpec =
         serde_json::from_str(&raw).with_context(|| format!("parse profile {}", path.display()))?;
     if spec.schema != SCHEMA_V1 {
-        bail!("unsupported profile schema `{}` (expected `{SCHEMA_V1}`)", spec.schema);
+        bail!(
+            "unsupported profile schema `{}` (expected `{SCHEMA_V1}`)",
+            spec.schema
+        );
     }
     if !spec.min_zandbox_version.is_empty() && !zandbox_version_ok(&spec.min_zandbox_version) {
         bail!(
@@ -266,6 +296,8 @@ fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
             spec.min_zandbox_version
         );
     }
+    egress::validate_profile_egress(&spec.egress_mode, &spec.allow_egress, spec.net_ns)
+        .with_context(|| format!("profile {}", path.display()))?;
     Ok(spec)
 }
 
@@ -340,7 +372,8 @@ fn build_zandbox_profile(
     match spec.seccomp.as_str() {
         "off" | "none" => {}
         "application" => {
-            p = p.seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
+            p = p
+                .seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
         }
         "default" | "" => {
             p = p.seccomp(Seccomp::new(SeccompProfile::Default).action(SeccompAction::Errno(1)));
@@ -439,6 +472,20 @@ fn cmd_run(
     command: Vec<String>,
 ) -> Result<ExitCode> {
     let spec = load_profile_spec(&profile)?;
+    if spec.egress_mode == "proxy_allowlist" {
+        // Fail closed: the CONNECT proxy exists (`bhote egress-proxy`) but
+        // the veth wiring that lets an isolated net namespace reach it does
+        // not. Refuse rather than silently run isolated (app breaks
+        // mysteriously) or honour --no-net-ns (allowlist bypassed entirely).
+        bail!(
+            "profile `{}` requests egress_mode=proxy_allowlist (allow_egress={:?}),              which `bhote run` cannot enforce yet: refusing to launch.              Run isolated (empty allow_egress) or see docs/EGRESS.md.",
+            spec.target,
+            spec.allow_egress
+        );
+    }
+    if no_net_ns && !spec.allow_egress.is_empty() {
+        bail!("--no-net-ns would bypass the profile egress allowlist; refusing");
+    }
     let exe = resolve_executable(&command[0])?;
 
     if let Some(expected) = verify_sha256 {
@@ -669,7 +716,11 @@ fn cmd_verify(
         "disarmed": disarmed,
     });
     println!("{}", serde_json::to_string(&out)?);
-    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_quarantine(path: PathBuf, vault: Option<PathBuf>, reason: String) -> Result<ExitCode> {
@@ -708,8 +759,7 @@ fn cmd_report(
     } else {
         fs::read_to_string(&input).with_context(|| format!("read report {input}"))?
     };
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).context("parse input JSON report")?;
+    let val: serde_json::Value = serde_json::from_str(&raw).context("parse input JSON report")?;
     let html_doc = report::render_html(&val);
     let mut wrote_file = false;
 
@@ -733,7 +783,10 @@ fn cmd_report(
             "text" => print!("{}", report::render_text(&val)),
             "csv" => print!("{}", report::render_csv(&val)),
             "html" => println!("{html_doc}"),
-            "svg" => println!("{}", report::render_svg_from_html(&html_doc, font.as_deref())?),
+            "svg" => println!(
+                "{}",
+                report::render_svg_from_html(&html_doc, font.as_deref())?
+            ),
             other => bail!("unknown report format `{other}` (expected text|csv|html|svg)"),
         }
     }
@@ -779,7 +832,9 @@ fn main() -> ExitCode {
             allow_ro,
             force,
             target,
-        } => cmd_wrap(name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target),
+        } => cmd_wrap(
+            name, profile, bin_dir, allow_env, allow_rw, allow_ro, force, target,
+        ),
         Cmd::Verify {
             name,
             bin_dir,
@@ -792,6 +847,13 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::EgressProxy {
+            allow,
+            listen,
+            max_connections,
+        } => egress::parse_allowlist(&allow)
+            .and_then(|parsed| egress::serve_proxy(&listen, parsed, max_connections))
+            .map(|_| ExitCode::SUCCESS),
         Cmd::Report {
             input,
             format,
@@ -873,11 +935,21 @@ mod tests {
 
         let rec = quarantine::quarantine_file(&victim, &vault, "unit test").unwrap();
         assert!(!victim.exists());
-        assert_eq!(fs::metadata(&rec.payload_path).unwrap().permissions().mode() & 0o777, 0);
+        assert_eq!(
+            fs::metadata(&rec.payload_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
 
         quarantine::restore_entry(&rec.id, &vault).unwrap();
         assert!(victim.exists());
-        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
