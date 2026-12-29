@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bhote.registry_entry.v1",
+  "title": "bhote behavior registry entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "created_at",
+    "status",
+    "indicators",
+    "evidence",
+    "reporter",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "bhote.registry_entry.v1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^bhote-[0-9a-f]{16}$"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "status": {
+      "enum": [
+        "active",
+        "disputed",
+        "retracted",
+        "superseded"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 280
+    },
+    "indicators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "file_hash",
+              "canary_hit",
+              "egress_attempt",
+              "fingerprint_api",
+              "finding_kind"
+            ]
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "path_hint": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "decoy_kind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "host": {
+            "type": "string",
+            "maxLength": 253
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "protocol": {
+            "enum": [
+              "tcp",
+              "udp",
+              "http",
+              "https",
+              "dns",
+              "other"
+            ]
+          },
+          "api": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "severity": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "file_hash"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "sha256"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "canary_hit"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "decoy_kind"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "egress_attempt"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "host"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "fingerprint_api"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "api"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "finding_kind"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "kind"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bhote_version",
+        "command",
+        "findings_sha256",
+        "observed_at"
+      ],
+      "properties": {
+        "bhote_version": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "findings_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "os": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "archive_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "archive_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "reporter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pseudonym",
+        "public_key"
+      ],
+      "properties": {
+        "pseudonym": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "public_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$"
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "at",
+          "to",
+          "reason"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to": {
+            "enum": [
+              "active",
+              "disputed",
+              "retracted",
+              "superseded"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 512
+          }
+        }
+      }
+    }
+  }
+}
