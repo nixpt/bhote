@@ -277,6 +277,12 @@ detected or denied/normalized, not necessarily hard-blocked.
 
 ### Wave 5 — Traps + fanotify watch (evaluate, then build)
 
+Status: built as one draft PR (trap sysfs decoys + `bhote watch`
+spike). Spike verdict and inotify comparison: `docs/WATCH.md`.
+Notify-only is the shippable shape; permission-event deny is
+explicitly not built until an allowlist is proven against real
+readers.
+
 - Scope: trap plant decoy EDID/power_supply/DMI-shaped fake sysfs
   for sysfs-root-taking apps; spike fanotify permission events
   over the Wave 3 mask set as root pack role `bhote watch`

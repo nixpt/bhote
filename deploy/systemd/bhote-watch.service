@@ -1,0 +1,28 @@
+[Unit]
+Description=bhote fanotify fingerprint-read watch (root pack role)
+# Prerequisite: bhote watch (Wave 5) in the installed binary. Notify-only
+# by default; see docs/WATCH.md before considering --permission.
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/bhote watch
+# fanotify permission/classic mode needs CAP_SYS_ADMIN in the initial
+# user namespace; DAC_READ_SEARCH resolves reader identity. Nothing else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LockPersonality=true
+RestrictSUIDSGID=true
+Restart=on-failure
+RestartSec=5
+# Exit 2 means "events seen" on a bounded run; the daemon shape runs
+# until killed, so a failure exit here is a real could-not-watch.
+SuccessExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

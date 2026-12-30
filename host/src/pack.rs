@@ -5,8 +5,8 @@
 //! alarmed when the pack agrees there is a predator. `bhote pack` is
 //! that model in code:
 //!
-//! * **Roles** — each instance is a `scanner`, `trap`, `egress`, or
-//!   `heartbeat` dog.
+//! * **Roles** — each instance is a `scanner`, `trap`, `egress`, `heartbeat`, or
+//!   `watch` dog (the root fanotify fingerprint-read watch).
 //! * **Territory** — each dog is assigned paths; overlapping territory
 //!   is reported so coverage gaps/double-watch are visible.
 //! * **Shared event bus** — one append-only NDJSON file every dog
@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CONFIG_SCHEMA: &str = "bhote.pack_config.v1";
 pub const EVENT_SCHEMA: &str = "bhote.pack_event.v1";
 pub const VERDICT_SCHEMA: &str = "bhote.pack_verdict.v1";
-pub const ROLES: [&str; 4] = ["scanner", "trap", "egress", "heartbeat"];
+pub const ROLES: [&str; 5] = ["scanner", "trap", "egress", "heartbeat", "watch"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackConfig {
@@ -413,6 +413,10 @@ mod tests {
         let mut c = cfg();
         c.dogs[1].id = "alpha".into();
         assert!(c.validate().is_err());
+        // Wave 5: the root fanotify watch is a pack role.
+        let mut c = cfg();
+        c.dogs[0].role = "watch".into();
+        assert!(c.validate().is_ok());
     }
 
     #[test]

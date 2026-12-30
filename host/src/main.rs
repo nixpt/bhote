@@ -29,6 +29,7 @@ mod injection;
 mod safe_exec;
 mod snapshot;
 mod input_watch;
+mod watch;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -259,6 +260,32 @@ enum Cmd {
     Trap {
         #[command(subcommand)]
         action: TrapCmd,
+    },
+    /// Fanotify fingerprint-read watch (root pack role, fail-closed
+    /// unprivileged): NDJSON `fingerprint_read` events with reader
+    /// pid/comm for real /sys + /proc fingerprint sources. Notify-only
+    /// unless --permission (allow-all spike; see docs/WATCH.md).
+    /// Exit 0 quiet, 2 events seen, 1 could not watch.
+    Watch {
+        /// Path to watch (repeatable; default: fingerprint source set).
+        #[arg(long)]
+        path: Vec<PathBuf>,
+        /// Suppress reader comm name (repeatable; counted in summary).
+        #[arg(long)]
+        allow_comm: Vec<String>,
+        /// Suppress reader pid (repeatable; counted in summary).
+        #[arg(long)]
+        allow_pid: Vec<i32>,
+        /// Permission events instead of notifications (needs
+        /// CAP_SYS_ADMIN; still allows every read in this spike).
+        #[arg(long)]
+        permission: bool,
+        /// Stop after this many ms (0 = run until killed).
+        #[arg(long, default_value_t = 0)]
+        duration_ms: u64,
+        /// Stop after this many emitted events (0 = no limit).
+        #[arg(long, default_value_t = 0)]
+        max_events: u64,
     },
     /// Run the host-side HTTP CONNECT egress allowlist proxy (standalone;
     /// see docs/EGRESS.md — `run` does not wire it into the net namespace yet).
@@ -607,7 +634,9 @@ enum SessionCmd {
 
 #[derive(Subcommand)]
 enum TrapCmd {
-    /// Plant decoy machine-id/TPM/env-token/API-key/cookie canaries in a
+    /// Plant decoy machine-id/TPM/env-token/API-key/cookie canaries plus a
+    /// fake sysfs/procfs fingerprint tree (DMI/boot_id/EDID/battery/MAC/…)
+    /// in a
     /// new or empty trap directory (refuses non-empty dirs).
     Plant {
         /// Trap directory to create/use.
@@ -2204,6 +2233,34 @@ fn main() -> ExitCode {
         } => cmd_verify_manifest(manifest, public_key, signature),
         Cmd::Inspect { path, format } => cmd_inspect(path, format),
         Cmd::Trap { action } => cmd_trap(action),
+        Cmd::Watch { path, allow_comm, allow_pid, permission, duration_ms, max_events } => {
+            let opts = watch::Opts {
+                paths: path,
+                allow_comm,
+                allow_pid,
+                permission,
+                duration_ms,
+                max_events,
+            };
+            match watch::run(&opts) {
+                Ok(summary) if summary.events > 0 => Ok(ExitCode::from(2)),
+                Ok(_) => Ok(ExitCode::SUCCESS),
+                Err(err) => {
+                    // Fail-closed must be machine-visible, not just a
+                    // stderr line a monitor never sees.
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema": watch::SCHEMA,
+                            "kind": "watch_failed",
+                            "severity": "critical",
+                            "error": format!("{err:#}"),
+                        })
+                    );
+                    Err(err)
+                }
+            }
+        }
         Cmd::EgressProxy {
             allow,
             listen,
