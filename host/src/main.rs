@@ -13,6 +13,7 @@ mod heartbeat;
 mod classify;
 mod pack;
 mod delete_guard;
+mod fingerprint;
 mod gate;
 mod quarantine;
 mod report;
