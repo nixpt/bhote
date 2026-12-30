@@ -38,3 +38,6 @@ tar = "0.4"
 zandbox = "0.2.0"
 inotify = "0.11"
 regex = "1"
+bhote-agent-audit = { path = "../crates/bhote-agent-audit" }
+bhote-secrets = { path = "../crates/bhote-secrets" }
+bhote-posture = { path = "../crates/bhote-posture" }

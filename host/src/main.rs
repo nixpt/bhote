@@ -35,6 +35,7 @@ mod resource_watch;
 mod checkpoint;
 mod fingerprint_mask;
 mod watch;
+mod ported;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -651,6 +652,51 @@ enum Cmd {
         #[arg(long)]
         duration_secs: Option<u64>,
         /// Exit 1 if any PID crosses a threshold.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Audit (and optionally repair) AI-agent permission/settings configs
+    /// (~/.claude, ~/.cece, ~/.config/opencode) against a capability policy.
+    AgentAudit {
+        /// Home directory to scan (defaults to $HOME).
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Policy TOML path (defaults to discovery).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Losslessly repair findings in-place.
+        #[arg(long)]
+        fix: bool,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan a file or directory for hardcoded secrets and optional VCS
+    /// `.gitignore`-tracked hygiene leaks (zero-network).
+    ScanSecrets {
+        /// File or directory to scan (defaults to `.`).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Also audit git-tracked files that match `.gitignore`.
+        #[arg(long)]
+        vcs: bool,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 if any finding is detected.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Evaluate declarative TOML/JSON host-posture policies (process
+    /// allow/deny, child-guard, listening-port guard) against live state.
+    Posture {
+        /// Directory containing `*.toml` / `*.json` posture policies.
+        #[arg(long, default_value = "policies")]
+        policy_dir: PathBuf,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 if any policy check fails.
         #[arg(long)]
         strict: bool,
     },
@@ -2795,6 +2841,23 @@ fn main() -> ExitCode {
                 )),
             }
         }
+        Cmd::AgentAudit {
+            home,
+            policy,
+            fix,
+            json,
+        } => ported::cmd_agent_audit(home, policy, fix, json),
+        Cmd::ScanSecrets {
+            path,
+            vcs,
+            json,
+            strict,
+        } => ported::cmd_scan_secrets(path, vcs, json, strict),
+        Cmd::Posture {
+            policy_dir,
+            json,
+            strict,
+        } => ported::cmd_posture(policy_dir, json, strict),
     };
     match res {
         Ok(code) => code,
