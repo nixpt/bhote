@@ -207,7 +207,7 @@ pub fn ancestors(snapshot: &BTreeMap<u32, ProcInfo>, pid: u32) -> Vec<u32> {
             break;
         };
         let parent = info.ppid;
-        if parent == 0 || !seen.insert(parent) {
+        if parent == 0 || !seen.insert(parent) || !snapshot.contains_key(&parent) {
             break;
         }
         out.push(parent);
@@ -421,32 +421,47 @@ pub fn parse_session_ledger(text: &str) -> Result<Vec<OpenSession>, String> {
 /// `session_id` plus `ts_unix` (or `timestamp_unix_ms`). A heartbeat
 /// with neither pid nor session id proves only that *something* is
 /// alive; it deliberately covers no process.
-pub fn parse_heartbeats(text: &str) -> Vec<Heartbeat> {
+pub fn parse_heartbeats(text: &str) -> Result<Vec<Heartbeat>, String> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+        let line_no = idx + 1;
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| format!("line {line_no}: {e}"))?;
         let ts_unix = value.get("ts_unix").and_then(Value::as_u64).or_else(|| {
             value
                 .get("timestamp_unix_ms")
                 .and_then(Value::as_u64)
                 .map(|ms| ms / 1000)
         });
-        let Some(ts_unix) = ts_unix else { continue };
+        let Some(ts_unix) = ts_unix else {
+            return Err(format!("line {line_no}: missing ts_unix/timestamp_unix_ms"));
+        };
+        let pid = match value.get("pid") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| format!("line {line_no}: pid is not an unsigned integer"))?
+                    as u32,
+            ),
+        };
+        let session_id = match value.get("session_id") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| format!("line {line_no}: session_id is not a string"))?
+                    .to_string(),
+            ),
+        };
         out.push(Heartbeat {
-            pid: value.get("pid").and_then(Value::as_u64).map(|p| p as u32),
-            session_id: value
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            pid,
+            session_id,
             ts_unix,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Decode Linux `st_dev` into (major, minor) as printed by
@@ -544,7 +559,15 @@ pub fn load_coverage(cfg: &Config) -> Coverage {
     }
     for heartbeat_file in &cfg.heartbeat_files {
         match fs::read_to_string(heartbeat_file) {
-            Ok(text) => coverage.heartbeats.extend(parse_heartbeats(&text)),
+            Ok(text) => match parse_heartbeats(&text) {
+                Ok(beats) => coverage.heartbeats.extend(beats),
+                Err(e) => {
+                    coverage.evidence_ok = false;
+                    coverage
+                        .problems
+                        .push(format!("heartbeat {}: {e}", heartbeat_file.display()));
+                }
+            },
             Err(e) => {
                 coverage.evidence_ok = false;
                 coverage
@@ -554,15 +577,17 @@ pub fn load_coverage(cfg: &Config) -> Coverage {
         }
     }
     if !cfg.lock_files.is_empty() {
-        let lock_table = fs::read_to_string(cfg.proc_root.join("locks"))
-            .ok()
-            .map(|text| parse_proc_locks(&text));
-        if lock_table.is_none() {
-            coverage.problems.push(format!(
-                "lock table {} unreadable; holder status unknown",
-                cfg.proc_root.join("locks").display()
-            ));
-        }
+        let lock_table = match fs::read_to_string(cfg.proc_root.join("locks")) {
+            Ok(text) => Some(parse_proc_locks(&text)),
+            Err(e) => {
+                coverage.evidence_ok = false;
+                coverage.problems.push(format!(
+                    "lock table {} unreadable ({e}); holder status unknown",
+                    cfg.proc_root.join("locks").display()
+                ));
+                None
+            }
+        };
         for lock_file in &cfg.lock_files {
             coverage
                 .locks
@@ -753,10 +778,23 @@ pub struct RealSignaler {
 
 impl Signaler for RealSignaler {
     fn signal(&mut self, pid: u32, starttime: u64, sig: i32) -> Result<(), String> {
+        if pid <= 1 {
+            return Err("pid_le_1".to_string());
+        }
         // PID-reuse guard: the incarnation we judged must still be
-        // the incarnation we signal.
+        // the incarnation we signal, and must still be signalable.
         match read_proc(&self.proc_root, pid) {
-            Some(info) if info.starttime == starttime => {}
+            Some(info) if info.starttime == starttime => {
+                if info.is_zombie() {
+                    return Err("zombie".to_string());
+                }
+                if info.is_kernel_thread() {
+                    return Err("kernel_thread".to_string());
+                }
+                if info.uid.is_none() || info.uid == Some(0) || info.uid != Some(current_uid()) {
+                    return Err("uid_changed".to_string());
+                }
+            }
             Some(_) => return Err("pid_reused".to_string()),
             None => return Err("process_gone".to_string()),
         }
@@ -827,8 +865,9 @@ fn coverage_for(
     // Fresh heartbeat naming this process or an ancestor, or naming
     // a session that is open with a live runner ancestor.
     for heartbeat in &coverage.heartbeats {
+        let future = heartbeat.ts_unix > now;
         let age = now.saturating_sub(heartbeat.ts_unix);
-        let fresh = age <= cfg.heartbeat_max_age_secs;
+        let fresh = !future && age <= cfg.heartbeat_max_age_secs;
         let names_chain = heartbeat.pid.is_some_and(|pid| chain.contains(&pid));
         let names_open_session = heartbeat.session_id.as_ref().is_some_and(|sid| {
             coverage.open_sessions.iter().any(|s| {
@@ -843,7 +882,12 @@ fn coverage_for(
             verdict.session_id = heartbeat.session_id.clone();
             return verdict;
         }
-        if !fresh && names_chain {
+        if future {
+            verdict.evidence.push(format!(
+                "future_heartbeat:ts_unix={}:now={now}",
+                heartbeat.ts_unix
+            ));
+        } else if !fresh && names_chain {
             verdict
                 .evidence
                 .push(format!("stale_heartbeat:age_secs={age}"));
@@ -1708,10 +1752,68 @@ mod tests {
 
         let beats = parse_heartbeats(
             "{\"ts_unix\":100,\"pid\":42}\n{\"timestamp_unix_ms\":200000,\"session_id\":\"b\"}\n{\"ts_unix\":300}\n",
-        );
+        )
+        .unwrap();
         assert_eq!(beats.len(), 3);
         assert_eq!(beats[1].ts_unix, 200);
         assert_eq!(beats[2].pid, None);
+        assert!(parse_heartbeats("not json\n").is_err());
+        assert!(parse_heartbeats("{\"pid\":42}\n").is_err());
+        assert!(parse_heartbeats("{\"ts_unix\":1,\"pid\":\"x\"}\n").is_err());
+    }
+
+    #[test]
+    fn future_heartbeat_does_not_cover() {
+        let cfg = cfg();
+        let mut state = State::default();
+        let mut rec = Recorder::default();
+        let coverage = Coverage {
+            evidence_ok: true,
+            heartbeats: vec![Heartbeat {
+                pid: Some(42),
+                session_id: None,
+                ts_unix: 2000,
+            }],
+            ..Coverage::default()
+        };
+        let gpu = GpuReading::off();
+        let mut all = Vec::new();
+        for now in [1000u64, 1061] {
+            let snapshot =
+                BTreeMap::from([(42, info(42, 1, "worker", 1400 * now.saturating_sub(1000)))]);
+            all.extend(evaluate(
+                &cfg, &snapshot, &gpu, &coverage, &mut state, now, &mut rec,
+            ));
+        }
+        assert_eq!(kinds(&all), ["warn"]);
+        assert!(all[0]["evidence"].to_string().contains("future_heartbeat"));
+    }
+
+    #[test]
+    fn missing_parent_is_not_an_ancestor() {
+        let snapshot = BTreeMap::from([(42, info(42, 77, "worker", 0))]);
+        assert!(ancestors(&snapshot, 42).is_empty());
+    }
+
+    #[test]
+    fn broken_coverage_load_marks_evidence_false() {
+        let dir = std::env::temp_dir().join(format!("bhote-rw-cov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let proc_root = dir.join("proc");
+        fs::create_dir_all(&proc_root).unwrap();
+        let lock = dir.join("run.lock");
+        let beat = dir.join("heartbeat.ndjson");
+        fs::write(&beat, "{not json}\n").unwrap();
+        let mut cfg = cfg();
+        cfg.proc_root = proc_root;
+        cfg.lock_files = vec![lock];
+        cfg.heartbeat_files = vec![beat];
+        let coverage = load_coverage(&cfg);
+        assert!(!coverage.evidence_ok);
+        assert!(coverage.problems.iter().any(|p| p.contains("lock table")));
+        assert!(coverage.problems.iter().any(|p| p.contains("heartbeat")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
