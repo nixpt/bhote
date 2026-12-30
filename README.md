@@ -41,6 +41,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Zero network grant** on every `bhote` capsule (`--net`, `--tcp`, `--process`, `--polyglot`, `--fs` write are never granted).
 - **Read-only confinement** via `crush-run --fs-read-only --fs-root <target> --crypto`.
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
+- **Signed, expiring exceptions:** `bhote report --exceptions <file> --exceptions-key <ed25519-pubkey>` suppresses only findings matched by an Ed25519-signed `bhote.signed_exceptions.v1` manifest (per-rule kind, path glob, optional host scope, required expiry and reason). Expired/out-of-scope rules are ignored; invalid rules or a bad/tampered signature fail closed; `suppressed` findings and key metadata remain in the report and `ok`/`--strict` are recomputed from the remaining high/critical findings.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -139,7 +140,39 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote report --input /tmp/scan.json \
   --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
+
+# 7. Issue signed, expiring exceptions and apply them to a report
+./host/target/release/bhote exceptions keygen --out-dir ./keys --name ci
+cat > /tmp/exceptions-unsigned.json <<'JSON'
+{
+  "schema": "bhote.signed_exceptions.v1",
+  "issuer": "security-team",
+  "issued_at": "2026-01-01T00:00:00Z",
+  "exceptions": [
+    {
+      "id": "EX-001",
+      "kind": "elf_binary",
+      "path": "vendor/**",
+      "reason": "reviewed vendor release 1.2.3",
+      "expires_at": "2026-12-31",
+      "host": "ci-runner-*"
+    }
+  ]
+}
+JSON
+./host/target/release/bhote exceptions sign --input /tmp/exceptions-unsigned.json \
+  --key-file ./keys/ci.key --key-id ci-2026 --out /tmp/exceptions.json
+./host/target/release/bhote exceptions verify --file /tmp/exceptions.json \
+  --public-key ./keys/ci.pub --json
+./host/target/release/bhote report --input /tmp/scan.json \
+  --exceptions /tmp/exceptions.json --exceptions-key ./keys/ci.pub --format text --strict
 ```
+
+Signed exception notes:
+- `--exceptions-key` accepts 64 hex chars or a key file (raw 32 bytes / hex); trust is supplied out-of-band, never read from the manifest itself.
+- `expires_at` is UTC (`YYYY-MM-DDTHH:MM:SSZ` or date-only `YYYY-MM-DD`, which expires at the start of the next UTC day); expired rules are ignored.
+- `path` uses `*` (single segment), `**` (any depth), and `?`; `kind="*"` matches any finding kind; optional `host` is a hostname glob (omitted = any host).
+- Signing rejects malformed rules; `verify` reports `active`/`expired`/`scope_mismatch`/`invalid`, exits `1` on bad signatures or invalid rules, and `report` refuses tampered/invalid manifests.
 
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.

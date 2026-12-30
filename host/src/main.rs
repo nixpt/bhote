@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod exceptions;
 mod quarantine;
 mod report;
 
@@ -148,6 +149,63 @@ enum Cmd {
         /// Fail with exit code 1 when the report is not ok (CI/install gate).
         #[arg(long)]
         strict: bool,
+        /// Signed exception manifest to apply before rendering/gating.
+        #[arg(long)]
+        exceptions: Option<PathBuf>,
+        /// Trusted Ed25519 public key for `--exceptions` (64 hex chars or path).
+        #[arg(long)]
+        exceptions_key: Option<String>,
+    },
+    /// Manage signed, expiring finding exception manifests.
+    Exceptions {
+        #[command(subcommand)]
+        cmd: ExceptionsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExceptionsCmd {
+    /// Generate an Ed25519 keypair for signing exception manifests.
+    Keygen {
+        /// Directory to write `<name>.key` (0600) and `<name>.pub`.
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Key file stem.
+        #[arg(long, default_value = "bhote-exceptions")]
+        name: String,
+        /// Overwrite existing key files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Sign an unsigned exception manifest with an Ed25519 private key.
+    Sign {
+        /// Unsigned manifest JSON file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Private key file (32 raw bytes or 64 hex chars).
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Key identifier embedded in the signature block.
+        #[arg(long)]
+        key_id: Option<String>,
+        /// Output path (stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify signature, schema, expiry, and host scope of a signed manifest.
+    Verify {
+        /// Signed exception manifest JSON file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Trusted Ed25519 public key (64 hex chars or path).
+        #[arg(long)]
+        public_key: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Hostname to scope rules against (defaults to local hostname).
+        #[arg(long)]
+        host: Option<String>,
     },
 }
 
@@ -700,6 +758,8 @@ fn cmd_report(
     csv: Option<PathBuf>,
     font: Option<PathBuf>,
     strict: bool,
+    exceptions_path: Option<PathBuf>,
+    exceptions_key: Option<String>,
 ) -> Result<ExitCode> {
     let raw = if input == "-" {
         let mut buf = String::new();
@@ -708,8 +768,28 @@ fn cmd_report(
     } else {
         fs::read_to_string(&input).with_context(|| format!("read report {input}"))?
     };
-    let val: serde_json::Value =
+    let mut val: serde_json::Value =
         serde_json::from_str(&raw).context("parse input JSON report")?;
+    if let Some(path) = exceptions_path {
+        let key_spec = exceptions_key
+            .as_deref()
+            .context("`--exceptions` requires `--exceptions-key <64-hex|path>`")?;
+        let key = exceptions::load_verifying_key(key_spec)?;
+        let ex_raw = fs::read_to_string(&path)
+            .with_context(|| format!("read exception manifest {}", path.display()))?;
+        let ex_doc: serde_json::Value = serde_json::from_str(&ex_raw)
+            .with_context(|| format!("parse exception manifest {}", path.display()))?;
+        let host = exceptions::current_host();
+        val = exceptions::apply_to_report(
+            &val,
+            &ex_doc,
+            &key,
+            exceptions::now_unix(),
+            &host,
+        )?;
+    } else if exceptions_key.is_some() {
+        bail!("`--exceptions-key` requires `--exceptions`");
+    }
     let html_doc = report::render_html(&val);
     let mut wrote_file = false;
 
@@ -734,7 +814,8 @@ fn cmd_report(
             "csv" => print!("{}", report::render_csv(&val)),
             "html" => println!("{html_doc}"),
             "svg" => println!("{}", report::render_svg_from_html(&html_doc, font.as_deref())?),
-            other => bail!("unknown report format `{other}` (expected text|csv|html|svg)"),
+            "json" => println!("{}", serde_json::to_string_pretty(&val)?),
+            other => bail!("unknown report format `{other}` (expected text|csv|html|svg|json)"),
         }
     }
 
@@ -742,6 +823,66 @@ fn cmd_report(
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_exceptions(cmd: ExceptionsCmd) -> Result<ExitCode> {
+    match cmd {
+        ExceptionsCmd::Keygen {
+            out_dir,
+            name,
+            force,
+        } => {
+            let info = exceptions::keygen(&out_dir, &name, force)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ExceptionsCmd::Sign {
+            input,
+            key_file,
+            key_id,
+            out,
+        } => {
+            let raw = fs::read_to_string(&input)
+                .with_context(|| format!("read unsigned manifest {}", input.display()))?;
+            let doc: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("parse unsigned manifest {}", input.display()))?;
+            let key = exceptions::load_signing_key(&key_file)?;
+            let signed = exceptions::sign_document(&doc, &key, key_id.as_deref())?;
+            let pretty = serde_json::to_string_pretty(&signed)?;
+            if let Some(path) = out {
+                fs::write(&path, format!("{pretty}\n"))
+                    .with_context(|| format!("write signed manifest {}", path.display()))?;
+            } else {
+                println!("{pretty}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ExceptionsCmd::Verify {
+            file,
+            public_key,
+            json,
+            host,
+        } => {
+            let raw = fs::read_to_string(&file)
+                .with_context(|| format!("read signed manifest {}", file.display()))?;
+            let doc: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("parse signed manifest {}", file.display()))?;
+            let key = exceptions::load_verifying_key(&public_key)?;
+            let host = host.unwrap_or_else(exceptions::current_host);
+            let report =
+                exceptions::verify_document(&doc, &key, exceptions::now_unix(), &host);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", exceptions::render_verify_text(&report));
+            }
+            Ok(if report.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -800,7 +941,20 @@ fn main() -> ExitCode {
             csv,
             font,
             strict,
-        } => cmd_report(input, format, html, svg, csv, font, strict),
+            exceptions,
+            exceptions_key,
+        } => cmd_report(
+            input,
+            format,
+            html,
+            svg,
+            csv,
+            font,
+            strict,
+            exceptions,
+            exceptions_key,
+        ),
+        Cmd::Exceptions { cmd } => cmd_exceptions(cmd),
     };
     match res {
         Ok(code) => code,
