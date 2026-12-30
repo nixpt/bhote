@@ -297,10 +297,9 @@ detected or denied/normalized, not necessarily hard-blocked.
   / normalized / classify-only / honest-limit) replacing estimates.
 - Depends on: Waves 1–4 merged (5 optional) for the *end-state*
   counts. The registry kinds and the audit itself do not depend on
-  them, so this wave was built ahead of that gate with the audit
-  split shipped vs pending — see [COVERAGE.md](COVERAGE.md), which
-  counts only `main` as shipped and #25/#26 as pending, with
-  Waves 3–5 design-only and uncounted. Re-audit when they merge.
+  them; [COVERAGE.md](COVERAGE.md) counts `main` v0.22.0 as shipped
+  (Waves 1–2 merged) and leaves the open Wave 3–5 draft PRs
+  uncounted. Re-audit when they merge.
 - Tests: validator accepts new kinds, rejects company/product
   names in examples; example entry from synthetic sweep fixture.
 - PR: `feat(registry): fingerprint_api indicator kinds`.

@@ -165,6 +165,14 @@
             ]
           }
         },
+        "dependentRequired": {
+          "source": [
+            "source_class"
+          ],
+          "source_class": [
+            "source"
+          ]
+        },
         "allOf": [
           {
             "if": {

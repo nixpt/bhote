@@ -165,6 +165,8 @@ def check(entry):
                 "tcp", "udp", "http", "https", "dns", "other"):
             errs.append(f"{where}.protocol")
         check_str(errs, i, "api", where, max_len=128, pattern=API_PATTERN)
+        if ("source" in i) != ("source_class" in i):
+            errs.append(f"{where}.source and source_class must be paired")
         if "source" in i and i["source"] not in FINGERPRINT_SOURCES:
             errs.append(f"{where}.source {i['source']!r}")
         if "source_class" in i:

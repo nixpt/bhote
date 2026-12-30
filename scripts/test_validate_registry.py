@@ -59,25 +59,24 @@ def main():
     if len(sweep_sources) != 12 or len(set(sweep_sources)) != 12:
         failures.append(f"sweep example must list 12 distinct sources: {sweep_sources}")
     # Coverage audit: every kind exactly once with canonical class, and
-    # both count lines recompute from the table rows.
+    # the count line recomputes from the table rows.
     coverage = (ROOT / "docs/COVERAGE.md").read_text()
     rows = re.findall(r"^\| `([a-z_]+)` \| ([a-z_]+) \| ([^|]+?) \| ([^|]+?) \|",
                        coverage, re.M)
     if [r[0] for r in rows] != enum:
         failures.append("COVERAGE.md table sources != schema enum (order/content)")
-    for source, cls, _shipped, _pending in rows:
+    for source, cls, _shipped, _note in rows:
         if validator.FINGERPRINT_SOURCES.get(source) != cls:
             failures.append(f"COVERAGE.md class mismatch for {source}")
     order = ["detected+denied", "detected+denied(partial)", "denied",
              "denied(partial)", "detected", "normalized", "classify-only"]
-    for name, idx in (("shipped", 2), ("pending-pr25-pr26", 3)):
-        counts = collections.Counter(r[idx].strip() for r in rows)
-        if sum(counts.values()) != 42 or set(counts) - set(order):
-            failures.append(f"COVERAGE.md {name} buckets invalid: {dict(counts)}")
-        line = (f"{name}: " + " ".join(f"{k}={counts.get(k, 0)}" for k in order)
-                + " (total 42)")
-        if line not in coverage:
-            failures.append(f"COVERAGE.md count line drifted, expected: {line}")
+    counts = collections.Counter(r[2].strip() for r in rows)
+    if sum(counts.values()) != 42 or set(counts) - set(order):
+        failures.append(f"COVERAGE.md shipped buckets invalid: {dict(counts)}")
+    line = ("shipped: " + " ".join(f"{k}={counts.get(k, 0)}" for k in order)
+            + " (total 42)")
+    if line not in coverage:
+        failures.append(f"COVERAGE.md count line drifted, expected: {line}")
     invalid = sorted((ROOT / "registry/examples/invalid").glob("*.json"))
     if len(invalid) < 20:
         failures.append(f"expected >=20 invalid fixtures, found {len(invalid)}")
