@@ -31,8 +31,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 yara-x = { version = "1.25", optional = true }
-pid-event-policy = { git = "https://github.com/nixpt/pid-event-policy-rs", tag = "v0.1.1", optional = true }
-bpf-ringbuf-drain = { git = "https://github.com/nixpt/bpf-ringbuf-drain-rs", tag = "v0.2.1", optional = true }
+pid-event-policy = { version = "0.1.1", optional = true }
+bpf-ringbuf-drain = { version = "0.2.1", optional = true }
 aya = { version = "0.13", optional = true }
 bytemuck = { version = "1.14", features = ["derive"], optional = true }
 tokio = { version = "1", features = ["rt", "time"], optional = true }

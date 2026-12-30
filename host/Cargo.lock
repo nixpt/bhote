@@ -334,7 +334,8 @@ dependencies = [
 [[package]]
 name = "bpf-ringbuf-drain"
 version = "0.2.1"
-source = "git+https://github.com/nixpt/bpf-ringbuf-drain-rs?tag=v0.2.1#39e9ee4fcc04bb55e743c511ed153c54ae983428"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4fdaa29bd111ce64adb98108e3f71dbc66c155a36111d9c131005cd6d14407c"
 dependencies = [
  "aya",
  "bytemuck",
@@ -2202,7 +2203,8 @@ dependencies = [
 [[package]]
 name = "pid-event-policy"
 version = "0.1.1"
-source = "git+https://github.com/nixpt/pid-event-policy-rs?tag=v0.1.1#2bed943a027347f377248330c0199c5120ef529c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ecc3da848e66d85baeb57a11b616579b0ecd82599fb49668b2b5d6d3131c78e"
 
 [[package]]
 name = "pin-project-lite"
