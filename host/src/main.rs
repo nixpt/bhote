@@ -9,6 +9,7 @@ mod archive;
 mod exceptions;
 mod inspect;
 mod egress;
+mod heartbeat;
 mod quarantine;
 mod report;
 mod session;
@@ -259,6 +260,17 @@ enum Cmd {
         /// Exit after handling this many connections (tests / one-shot gates).
         #[arg(long)]
         max_connections: Option<u64>,
+    },
+    /// Emit NDJSON heartbeat (one-shot or --watch); --check-stale is dead-man check.
+    Heartbeat {
+        #[arg(long)] watch: bool,
+        #[arg(long, default_value_t = 60)] interval: u64,
+        #[arg(long)] count: Option<u64>,
+        #[arg(long)] trap_dir: Option<PathBuf>,
+        #[arg(long)] scan_dir: Option<PathBuf>,
+        #[arg(long)] out: Option<PathBuf>,
+        #[arg(long)] check_stale: Option<PathBuf>,
+        #[arg(long, default_value_t = 300)] max_age: u64,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -1618,6 +1630,9 @@ fn main() -> ExitCode {
         } => egress::parse_allowlist(&allow)
             .and_then(|parsed| egress::serve_proxy(&listen, parsed, max_connections))
             .map(|_| ExitCode::SUCCESS),
+        Cmd::Heartbeat { watch, interval, count, trap_dir, scan_dir, out, check_stale, max_age } => {
+            heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
+        }
         Cmd::Report {
             input,
             format,
