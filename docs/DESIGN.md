@@ -63,6 +63,17 @@ CLI package, or AI-agent PR can ship:
 6. **Quarantine (host-side)**
    - Kill process group + revoke egress + preserve report. Never auto-delete.
 
+7. **YARA-X bridge (optional host feature, `--features yara`)**
+   - `bhote scan-yara --rules <file|dir> [--strict] <path...>` compiles
+     operator-supplied YARA rules with the pure-Rust `yara-x` crate and
+     emits the same `{ ok, findings }` shape as the Crush scanners, so
+     community/vendor rulesets compose with `bhote report` and CI gates.
+   - Off by default: the stock `bhote-host` build does not link `yara-x`.
+     Rules are local files only — no fetching, capsules stay zero-network.
+   - Severity from rule `severity` metadata (default `high`); compile
+     errors abort the scan, unreadable files/timeouts are `high` findings
+     (fail-closed, never silent skips).
+
 ## Enforcement Profile (`zandbox >= 0.2.0`)
 Strict fail-closed defaults emitted by `capsules/profile_emit.crush` and enforced
 by `host/` (`bhote`):

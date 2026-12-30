@@ -32,6 +32,10 @@ jobs:
         run: cargo clippy --manifest-path host/Cargo.toml --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release --manifest-path host/Cargo.toml
+      - name: Test bhote-host with yara feature
+        run: cargo test --manifest-path host/Cargo.toml --features yara
+      - name: Clippy bhote-host with yara feature
+        run: cargo clippy --manifest-path host/Cargo.toml --all-targets --features yara -- -D warnings
 
   capsules-setup-crush:
     name: Capsules (setup-crush v0.13.0)

@@ -9,6 +9,11 @@ license = "MIT OR Apache-2.0"
 name = "bhote"
 path = "src/main.rs"
 
+[features]
+# Optional YARA-X bridge: `bhote scan-yara` over operator-supplied rules.
+# Off by default so the stock binary keeps its minimal dependency set.
+yara = ["dep:yara-x"]
+
 [dependencies]
 anyhow = "1"
 flate2 = { version = "~1.1.9", default-features = false, features = ["rust_backend"] }
@@ -17,4 +22,5 @@ noonoo = { version = "0.21.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+yara-x = { version = "1.25", optional = true }
 zandbox = "0.2.0"

@@ -9,6 +9,8 @@ mod archive;
 mod quarantine;
 mod report;
 mod session;
+#[cfg(feature = "yara")]
+mod yara;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -212,6 +214,26 @@ enum Cmd {
         /// Fail with exit code 1 when the report is not ok (CI/install gate).
         #[arg(long)]
         strict: bool,
+    },
+    /// Scan files/directories with operator-supplied YARA rules (yara-x);
+    /// emits the standard `{ ok, findings }` JSON report. Requires the
+    /// `yara` cargo feature.
+    #[cfg(feature = "yara")]
+    ScanYara {
+        /// YARA rule file, or directory searched recursively for
+        /// `*.yar`/`*.yara` (repeatable).
+        #[arg(long, required = true)]
+        rules: Vec<PathBuf>,
+        /// Per-file scan timeout in seconds.
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Fail with exit code 1 when any high/critical rule matches
+        /// (CI/install gate).
+        #[arg(long)]
+        strict: bool,
+        /// Files or directories to scan (directories are walked recursively).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -1100,6 +1122,21 @@ fn cmd_report(
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(feature = "yara")]
+fn cmd_scan_yara(
+    rules: Vec<PathBuf>,
+    timeout_secs: u64,
+    strict: bool,
+    paths: Vec<PathBuf>,
+) -> Result<ExitCode> {
+    let report = yara::scan(&rules, &paths, Duration::from_secs(timeout_secs))?;
+    println!("{}", serde_json::to_string(&report)?);
+    if strict && !report::report_ok(&report) {
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -1187,6 +1224,13 @@ fn main() -> ExitCode {
             font,
             strict,
         } => cmd_report(input, format, html, svg, csv, sarif, font, strict),
+        #[cfg(feature = "yara")]
+        Cmd::ScanYara {
+            rules,
+            timeout_secs,
+            strict,
+            paths,
+        } => cmd_scan_yara(rules, timeout_secs, strict, paths),
     };
     match res {
         Ok(code) => code,
