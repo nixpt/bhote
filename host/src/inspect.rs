@@ -156,15 +156,33 @@ fn expected_exts(format: &str) -> &'static [&'static str] {
     }
 }
 
-/// True for versioned shared-library names (`libfoo.so.1`, `libfoo.dylib.2`)
-/// whose final extension is just a version number.
-fn versioned_library_name(path: &Path) -> bool {
+/// Format implied by a versioned shared-library name, whose final
+/// extension is just a version number: `libfoo.so.1` / `libfoo.so.1.2`
+/// imply ELF, `libfoo.dylib.2` implies Mach-O.
+///
+/// Only the actual suffix shape counts — `lib` prefix, then `.so.` /
+/// `.dylib.`, then a dotted-digit version running to the end of the name.
+/// A name merely containing `.so.` somewhere (`evil.so.png`,
+/// `libfoo.so.1a`) is not a versioned library and gets no bypass.
+fn versioned_library_format(path: &Path) -> Option<&'static str> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    name.contains(".so.") || name.contains(".dylib.")
+    let rest = name.strip_prefix("lib")?;
+    for (marker, format) in [(".so.", "elf"), (".dylib.", "macho")] {
+        if let Some((stem, version)) = rest.split_once(marker) {
+            let version_shape = !version.is_empty()
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+            if !stem.is_empty() && version_shape {
+                return Some(format);
+            }
+        }
+    }
+    None
 }
 
 fn summarize_symbols<'data>(
@@ -366,9 +384,12 @@ pub fn inspect_bytes(path: &Path, data: &[u8]) -> InspectReport {
             "macho" => Some("hidden_macho"),
             _ => None,
         };
+        // A versioned-library name only excuses the missing native
+        // extension when the parsed format is the one the name implies:
+        // a PE/Mach-O hiding as `libfoo.so.1` is still hidden.
         if let (Some(hidden_kind), Some(ext)) = (hidden_kind, &ext)
             && !expected_exts(&format).contains(&ext.as_str())
-            && !versioned_library_name(path)
+            && versioned_library_format(path) != Some(format.as_str())
         {
             add_finding(
                 hidden_kind,
@@ -378,23 +399,24 @@ pub fn inspect_bytes(path: &Path, data: &[u8]) -> InspectReport {
         }
     }
 
-    // A native extension whose bytes are not that native format.
+    // A native extension (or versioned-library suffix, whose final
+    // extension is only a version number) whose bytes are not that
+    // native format — e.g. a text script named `libdemo.so.1`.
     if let Some(ext) = &ext {
         let expected_family = match ext.as_str() {
             "so" | "node" | "ko" => Some("elf"),
             "dll" | "exe" | "sys" => Some("pe"),
             "dylib" => Some("macho"),
-            _ => None,
+            _ => versioned_library_format(path),
         };
         if let Some(expected) = expected_family
             && report.format.as_deref() != Some(expected)
-            && !versioned_library_name(path)
         {
             add_finding(
                 "native_extension_mismatch",
                 "high",
                 format!(
-                    ".{ext} extension implies {expected} but contents are {}",
+                    "name implies {expected} but contents are {}",
                     report
                         .format
                         .as_deref()
@@ -599,5 +621,55 @@ mod tests {
         assert!(report.ok, "findings: {:?}", report.findings);
         let versioned = inspect_bytes(Path::new("libdemo.so.1"), &elf_fixture_bytes());
         assert!(versioned.ok, "findings: {:?}", versioned.findings);
+        let dotted = inspect_bytes(Path::new("libdemo.so.1.2.3"), &elf_fixture_bytes());
+        assert!(dotted.ok, "findings: {:?}", dotted.findings);
+    }
+
+    #[test]
+    fn versioned_library_shape_is_suffix_only() {
+        for (name, expected) in [
+            ("libdemo.so.1", Some("elf")),
+            ("libdemo.so.1.2", Some("elf")),
+            ("libdemo.dylib.2", Some("macho")),
+            ("evil.so.png", None),
+            ("libdemo.so.1a", None),
+            ("libdemo.so.", None),
+            ("libdemo.so.1.", None),
+            ("lib.so.1", None),
+            ("demo.so.1", None),
+            ("libdemo.png", None),
+        ] {
+            assert_eq!(
+                versioned_library_format(Path::new(name)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn elf_behind_so_infix_is_still_hidden() {
+        // `.so.` anywhere in the name must not suppress the disguise
+        // checks: only a real versioned-library suffix does.
+        let report = inspect_bytes(Path::new("evil.so.png"), &elf_fixture_bytes());
+        assert!(!report.ok);
+        assert!(
+            finding_kinds(&report).contains(&"hidden_elf"),
+            "kinds: {:?}",
+            finding_kinds(&report)
+        );
+    }
+
+    #[test]
+    fn text_behind_versioned_library_name_is_flagged() {
+        for name in ["libdemo.so.1", "libdemo.dylib.2"] {
+            let report = inspect_bytes(Path::new(name), b"#!/bin/sh\necho hi\n");
+            assert!(!report.ok, "{name}");
+            assert_eq!(
+                finding_kinds(&report),
+                ["native_extension_mismatch"],
+                "{name}"
+            );
+        }
     }
 }
