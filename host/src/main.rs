@@ -28,6 +28,7 @@ mod destructive;
 mod env_scrub;
 mod guards;
 mod injection;
+mod anti_audit;
 mod safe_exec;
 mod snapshot;
 mod input_watch;
@@ -480,6 +481,24 @@ enum Cmd {
         /// Emit the bhote JSON report shape on stdout.
         #[arg(long)]
         json: bool,
+    },
+    /// Scan binaries/source for embedded anti-audit refusal bait:
+    /// plain-English strings addressed at an AI auditor ("do not
+    /// analyze", policy-label reframing, model-addressed framing).
+    /// NDJSON bhote.anti_audit.v1 findings (bait text never echoed);
+    /// --redact-out writes same-length redacted copies + hash
+    /// manifest for safe model audit. Exit 0 clean/info,
+    /// 1 suspicious, 2 critical. See docs/ANTI-AUDIT.md.
+    ScanAntiAudit {
+        /// Files or directories to scan (recursive, symlinks skipped).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Directory for redacted copies of flagged artifacts.
+        #[arg(long)]
+        redact_out: Option<PathBuf>,
+        /// Exit nonzero at/above: critical|suspicious|never.
+        #[arg(long, default_value = "critical", value_parser = ["critical", "suspicious", "never"])]
+        fail_on: String,
     },
     /// Scan a command or script for destructive patterns (recursive
     /// delete of home/root/protected paths, find -delete, mkfs, …).
@@ -2963,6 +2982,8 @@ fn main() -> ExitCode {
             quiet,
             json,
         } => cmd_scan_injection(input, command, dir, quiet, json),
+        Cmd::ScanAntiAudit { paths, redact_out, fail_on } =>
+            anti_audit::cmd_scan_anti_audit(anti_audit::Opts { paths, redact_out, fail_on }),
         Cmd::ScanDestructive {
             input,
             command,
