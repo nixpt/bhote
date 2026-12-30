@@ -638,11 +638,12 @@ fn scan_tar<R: Read>(reader: &mut R, st: &mut ScanState<'_>, compressed_size: Op
         }
         // Consume payload for non-regular types too if a broken writer stored
         // data with them, then the 512-byte padding.
-        if !matches!(typeflag, '0' | '\0' | '7') && size > 0 {
-            if !skip_exact(reader, size).unwrap_or(false) {
-                st.finding("medium", "truncated_entry", &name, "entry data ends early");
-                break;
-            }
+        if !matches!(typeflag, '0' | '\0' | '7')
+            && size > 0
+            && !skip_exact(reader, size).unwrap_or(false)
+        {
+            st.finding("medium", "truncated_entry", &name, "entry data ends early");
+            break;
         }
         let pad = (512 - (size % 512)) % 512;
         if !skip_exact(reader, pad).unwrap_or(false) {
@@ -650,20 +651,21 @@ fn scan_tar<R: Read>(reader: &mut R, st: &mut ScanState<'_>, compressed_size: Op
             break;
         }
     }
-    if let Some(compressed) = compressed_size {
-        if st.total_uncompressed >= st.cfg.ratio_min && compressed > 0 {
-            let ratio = st.total_uncompressed / compressed;
-            if ratio > st.cfg.max_ratio {
-                st.finding(
-                    "critical",
-                    "compression_ratio_bomb",
-                    "",
-                    format!(
-                        "archive ratio {ratio}:1 ({} bytes from {compressed} bytes, limit {}:1)",
-                        st.total_uncompressed, st.cfg.max_ratio
-                    ),
-                );
-            }
+    if let Some(compressed) = compressed_size
+        && st.total_uncompressed >= st.cfg.ratio_min
+        && compressed > 0
+    {
+        let ratio = st.total_uncompressed / compressed;
+        if ratio > st.cfg.max_ratio {
+            st.finding(
+                "critical",
+                "compression_ratio_bomb",
+                "",
+                format!(
+                    "archive ratio {ratio}:1 ({} bytes from {compressed} bytes, limit {}:1)",
+                    st.total_uncompressed, st.cfg.max_ratio
+                ),
+            );
         }
     }
 }
@@ -704,23 +706,23 @@ fn parse_zip64_extra(extra: &[u8], uncomp: u64, comp: u64, offset: u64) -> (u64,
         if id == 0x0001 {
             let data = &extra[data_start..data_start + size];
             let mut p = 0usize;
-            if uncomp == 0xffff_ffff || uncomp == 0xffff_ffff_ffff_ffff {
-                if let Some(v) = le64(data, p) {
-                    u = v;
-                    p += 8;
-                }
+            if (uncomp == 0xffff_ffff || uncomp == 0xffff_ffff_ffff_ffff)
+                && let Some(v) = le64(data, p)
+            {
+                u = v;
+                p += 8;
             }
-            if comp == 0xffff_ffff || comp == 0xffff_ffff_ffff_ffff {
-                if let Some(v) = le64(data, p) {
-                    c = v;
-                    p += 8;
-                }
+            if (comp == 0xffff_ffff || comp == 0xffff_ffff_ffff_ffff)
+                && let Some(v) = le64(data, p)
+            {
+                c = v;
+                p += 8;
             }
-            if offset == 0xffff_ffff || offset == 0xffff_ffff_ffff_ffff {
-                if let Some(v) = le64(data, p) {
-                    o = v;
-                    let _ = p;
-                }
+            if (offset == 0xffff_ffff || offset == 0xffff_ffff_ffff_ffff)
+                && let Some(v) = le64(data, p)
+            {
+                o = v;
+                let _ = p;
             }
             break;
         }
