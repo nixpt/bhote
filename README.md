@@ -43,6 +43,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
 - **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
 - **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion.
+- **Preflight diagnostics:** `bhote doctor [--json] [--strict] [--systemd-dir <dir>]` probes Landlock ABI, seccomp support, user namespaces, cgroup v2 controllers, and audits installed `bhote*.service`/`.timer` units (missing `ExecStart`, non-executable targets, shell-wrapped commands). Fails on missing Landlock/seccomp (or disabled userns for non-root), warns on optional cgroup/userns gaps, and with `--strict` also exits 1 on warnings.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -149,6 +150,10 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 
 # SARIF can also be written to stdout for `github/codeql-action/upload-sarif`
 ./host/target/release/bhote report --input /tmp/scan.json --format sarif > /tmp/report.sarif
+# 7. Diagnose host prerequisites and installed systemd units (exit 1 on failure; --strict fails on warnings too)
+./host/target/release/bhote doctor
+./host/target/release/bhote doctor --json
+./host/target/release/bhote doctor --systemd-dir /etc/systemd/system --strict
 ```
 
 Notes:

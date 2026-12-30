@@ -4,6 +4,7 @@
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
 mod profile_diff;
+mod doctor;
 mod quarantine;
 mod report;
 
@@ -139,6 +140,20 @@ enum Cmd {
         /// Exit 1 when the candidate profile widens the security posture.
         #[arg(long)]
         strict: bool,
+    },
+    /// Probe Linux sandbox prerequisites (Landlock, seccomp, userns, cgroup v2)
+    /// and sanity-check installed bhote systemd units.
+    Doctor {
+        /// Emit machine-readable JSON (bhote.doctor.v1).
+        #[arg(long)]
+        json: bool,
+        /// Treat warnings as failures (exit 1 if any warning).
+        #[arg(long)]
+        strict: bool,
+        /// Override systemd unit directories to scan (repeatable; defaults to
+        /// /etc/systemd/system, /usr/lib/systemd/system, /lib/systemd/system).
+        #[arg(long)]
+        systemd_dir: Vec<PathBuf>,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -729,6 +744,24 @@ fn cmd_profile_diff(
     }
 }
 
+fn cmd_doctor(json: bool, strict: bool, systemd_dir: Vec<PathBuf>) -> Result<ExitCode> {
+    let dirs = if systemd_dir.is_empty() {
+        doctor::default_systemd_dirs()
+    } else {
+        systemd_dir
+    };
+    let (unhealthy, output) = doctor::run(&dirs, json, strict)?;
+    print!("{output}");
+    if !output.is_empty() && !output.ends_with('\n') {
+        println!();
+    }
+    if unhealthy {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
@@ -843,6 +876,11 @@ fn main() -> ExitCode {
             json,
             strict,
         } => cmd_profile_diff(before, after, json, strict),
+        Cmd::Doctor {
+            json,
+            strict,
+            systemd_dir,
+        } => cmd_doctor(json, strict, systemd_dir),
         Cmd::Report {
             input,
             format,
