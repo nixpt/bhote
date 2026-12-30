@@ -13,12 +13,16 @@
     {
       "type": "fingerprint_api",
       "api": "/etc/machine-id",
-      "severity": "high"
+      "severity": "high",
+      "source": "machine_id",
+      "source_class": "stable_id"
     },
     {
       "type": "fingerprint_api",
       "api": "/dev/tpmrm0",
-      "severity": "high"
+      "severity": "high",
+      "source": "tpm",
+      "source_class": "stable_id"
     },
     {
       "type": "finding_kind",

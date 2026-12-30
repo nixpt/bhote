@@ -295,7 +295,11 @@ detected or denied/normalized, not necessarily hard-blocked.
   registry schema/examples/validator; re-audit this doc's tables
   against shipped code, publish coverage count (detected / denied
   / normalized / classify-only / honest-limit) replacing estimates.
-- Depends on: Waves 1–4 merged (5 optional).
+- Depends on: Waves 1–4 merged (5 optional) for the *end-state*
+  counts. The registry kinds and the audit itself do not depend on
+  them; [COVERAGE.md](COVERAGE.md) counts `main` v0.22.0 as shipped
+  (Waves 1–2 merged) and leaves the open Wave 3–5 draft PRs
+  uncounted. Re-audit when they merge.
 - Tests: validator accepts new kinds, rejects company/product
   names in examples; example entry from synthetic sweep fixture.
 - PR: `feat(registry): fingerprint_api indicator kinds`.
@@ -304,6 +308,8 @@ detected or denied/normalized, not necessarily hard-blocked.
 
 CPUID, uname/sysinfo/statfs/getuid/clock, home-dir age, app
 self-knowledge: classify-only forever (seccomp uname filtering
-noted as possible Wave 3 stretch, not committed). Estimated end
-state: ~80/91 detected, ~50 runtime-denied/normalized, remainder
-classify-only by design.
+noted as possible Wave 3 stretch, not committed). The original estimated end
+state (~80/91 detected, ~50 runtime-denied/normalized) is superseded
+as a count by the audited 42-source table in
+[COVERAGE.md](COVERAGE.md); it remains only as the design-era
+estimate against the ~91-field map, not a shipped claim.

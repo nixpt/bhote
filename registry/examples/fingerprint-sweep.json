@@ -1,0 +1,107 @@
+{
+  "schema": "bhote.registry_entry.v1",
+  "id": "bhote-0000000000000000",
+  "created_at": "2026-12-29T00:00:00Z",
+  "status": "active",
+  "summary": "Synthetic sweep fixture: 12 distinct fingerprint sources in one artifact (illustrative, unsigned fixture key)",
+  "indicators": [
+    {
+      "type": "fingerprint_api",
+      "source": "machine_id",
+      "source_class": "stable_id",
+      "api": "/etc/machine-id",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "dmi",
+      "source_class": "stable_id",
+      "api": "/sys/class/dmi",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "gpu_uuid",
+      "source_class": "stable_id",
+      "api": "/proc/driver/nvidia/gpus",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "display_edid",
+      "source_class": "stable_id",
+      "api": "/sys/class/drm",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "battery",
+      "source_class": "stable_id",
+      "api": "/sys/class/power_supply",
+      "severity": "medium"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "mac_address",
+      "source_class": "stable_id",
+      "api": "/sys/class/net",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "boot_id",
+      "source_class": "posture_probe",
+      "api": "/proc/sys/kernel/random/boot_id",
+      "severity": "medium"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "luks_uuid",
+      "source_class": "stable_id",
+      "api": "/sys/class/block/dm/uuid",
+      "severity": "high"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "efivars",
+      "source_class": "posture_probe",
+      "api": "/sys/firmware/efi/efivars",
+      "severity": "medium"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "os_release",
+      "source_class": "category",
+      "api": "/etc/os-release",
+      "severity": "low"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "kernel_lockdown",
+      "source_class": "posture_probe",
+      "api": "/sys/kernel/security/lockdown",
+      "severity": "medium"
+    },
+    {
+      "type": "fingerprint_api",
+      "source": "kernel_taint",
+      "source_class": "posture_probe",
+      "api": "/proc/sys/kernel/tainted",
+      "severity": "medium"
+    }
+  ],
+  "evidence": {
+    "bhote_version": "0.20.1",
+    "command": "synthetic fixture entry (illustrative; no artifact scanned)",
+    "findings_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "observed_at": "2026-12-29T00:00:00Z",
+    "os": "linux",
+    "arch": "x86_64"
+  },
+  "reporter": {
+    "pseudonym": "fixture",
+    "public_key": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "history": []
+}

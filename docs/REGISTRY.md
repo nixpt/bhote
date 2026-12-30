@@ -28,7 +28,16 @@ One JSON file per entry, validated by
   - `file_hash` — sha256 (+ optional size, path hint)
   - `canary_hit` — decoy kind touched (never the canary value)
   - `egress_attempt` — host/port/protocol observed (no payloads)
-  - `fingerprint_api` — API/path referenced (machine-id, DMI, TPM, input hook…)
+  - `fingerprint_api` — fingerprint source referenced. Prefer the
+    canonical `source` kind (42 Linux source kinds: `machine_id`,
+    `dmi`, `tpm`, `gpu_uuid`, `display_edid`, … `wsl_probe`) with its
+    `source_class` (`stable_id` | `posture_probe` | `category`);
+    `api` may carry the exact path/API/env identifier observed.
+    Legacy entries with only `api` still validate, but `api` is an
+    identifier, not free text — no spaces, so no vendor/product
+    attribution can ride in as an indicator. Unknown `source` kinds
+    and class mismatches are rejected. Kind list and per-source
+    coverage audit: [COVERAGE.md](COVERAGE.md)
   - `finding_kind` — a bhote scanner/audit kind (e.g. `obfuscated_exec`)
 - `evidence` — reproducible bundle: bhote version, command, findings JSON
   hash, environment (OS/arch), timestamps, optional archive URL + its sha256.
@@ -50,8 +59,10 @@ file and `scripts/test_validate_registry.py` pins validator/schema sync
 — note that validating this repo's own `registry/` directory therefore
 fails by design (it contains those invalid fixtures).
 
-Example: [`registry/examples/sample-bundle.json`](../registry/examples/sample-bundle.json)
-(built from `fixtures/sample_bundle`, unsigned fixture key — illustrative only).
+Examples: [`registry/examples/sample-bundle.json`](../registry/examples/sample-bundle.json)
+(built from `fixtures/sample_bundle`, unsigned fixture key — illustrative only)
+and [`registry/examples/fingerprint-sweep.json`](../registry/examples/fingerprint-sweep.json)
+(synthetic entry listing 12 distinct fingerprint sources, illustrative only).
 
 ## Submission flow
 

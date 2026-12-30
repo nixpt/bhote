@@ -6,7 +6,9 @@ constraint in registry/schema.json: required/additional properties,
 types, enums, patterns, lengths, ranges, date-time/uri formats, the
 per-indicator-type required fields, and forbidden secret-like fields.
 Cryptographic signature/id verification belongs to the host (ed25519
-bridge), as documented in docs/REGISTRY.md.
+bridge), as documented in docs/REGISTRY.md. One check is stricter
+than the schema: source/source_class consistency (the schema enum
+cannot express the pairing without 42 branches).
 
 Usage: validate-registry.py [FILE|DIR ...]
   A directory is expanded recursively to its *.json entries (a file
@@ -22,12 +24,47 @@ from datetime import datetime
 FORBIDDEN = {"canary_value", "secret", "password", "token", "payload"}
 STATUSES = ("active", "disputed", "retracted", "superseded")
 INDICATOR_REQUIRED = {"file_hash": "sha256", "canary_hit": "decoy_kind",
-                      "egress_attempt": "host", "fingerprint_api": "api",
-                      "finding_kind": "kind"}
+                      "egress_attempt": "host", "finding_kind": "kind"}
+# fingerprint_api requires `source` (canonical kind, below) or legacy
+# `api` (path/API/env identifier). Source kinds mirror the Wave 1
+# fingerprint-source table ids (docs/COVERAGE.md); the test pins this
+# dict to the `source` enum in registry/schema.json.
+FINGERPRINT_SOURCES = {
+    # stable_id: stable hardware identifiers
+    "machine_id": "stable_id", "dmi": "stable_id", "tpm": "stable_id",
+    "gpu_uuid": "stable_id", "display_edid": "stable_id",
+    "mac_address": "stable_id", "battery": "stable_id",
+    "luks_uuid": "stable_id",
+    # posture_probe: security posture / containment probing
+    "boot_id": "posture_probe", "efivars": "posture_probe",
+    "acpi_tables": "posture_probe", "block_device": "posture_probe",
+    "pci_devices": "posture_probe", "bluetooth": "posture_probe",
+    "keyring": "posture_probe", "anti_debug": "posture_probe",
+    "proc_maps": "posture_probe", "input_activity": "posture_probe",
+    "container_probe": "posture_probe", "cgroup_probe": "posture_probe",
+    "hypervisor_probe": "posture_probe", "net_tcp": "posture_probe",
+    "net_arp": "posture_probe", "hosts_file": "posture_probe",
+    "ssh_env": "posture_probe", "devtools_probe": "posture_probe",
+    "kernel_lockdown": "posture_probe", "kernel_taint": "posture_probe",
+    # category: low-entropy fields, meaningful mainly in a sweep
+    "username": "category", "os_release": "category",
+    "kernel_release": "category", "uptime": "category",
+    "cpuinfo": "category", "meminfo": "category",
+    "hostname": "category", "resolv_conf": "category",
+    "localtime": "category", "session_env": "category",
+    "locale_env": "category", "proxy_env": "category",
+    "gpu_driver": "category", "wsl_probe": "category",
+}
+SOURCE_CLASSES = ("stable_id", "posture_probe", "category")
+# api is an identifier (path, env name, API symbol), never free text:
+# no spaces means no "Vendor X tracker"-style attribution can ride in
+# as an indicator. Behavior and sources only (docs/REGISTRY.md).
+API_PATTERN = r"[A-Za-z0-9_./][A-Za-z0-9_./*+:-]*"
 TOP_FIELDS = {"schema", "id", "created_at", "status", "summary", "indicators",
               "evidence", "reporter", "signature", "history"}
 INDICATOR_FIELDS = {"type", "sha256", "size", "path_hint", "decoy_kind", "host",
-                    "port", "protocol", "api", "kind", "severity"}
+                    "port", "protocol", "api", "source", "source_class",
+                    "kind", "severity"}
 EVIDENCE_FIELDS = {"bhote_version", "command", "findings_sha256", "observed_at",
                    "os", "arch", "archive_url", "archive_sha256"}
 REPORTER_FIELDS = {"pseudonym", "public_key"}
@@ -105,10 +142,17 @@ def check(entry):
         if not check_object(errs, i, where, ("type",), INDICATOR_FIELDS):
             continue
         req = INDICATOR_REQUIRED.get(i.get("type"))
-        if req is None:
+        if i.get("type") == "fingerprint_api":
+            if "source" not in i and "api" not in i:
+                errs.append(f"{where} fingerprint_api missing source or api")
+        elif req is None:
             errs.append(f"{where}.type {i.get('type')!r}")
         elif req not in i:
             errs.append(f"{where} {i['type']} missing {req}")
+        if i.get("type") != "fingerprint_api":
+            for k in ("source", "source_class", "api"):
+                if k in i:
+                    errs.append(f"{where}.{k} only on fingerprint_api")
         check_str(errs, i, "sha256", where, pattern=HEX64)
         if "size" in i and (not is_int(i["size"]) or i["size"] < 0):
             errs.append(f"{where}.size")
@@ -120,7 +164,17 @@ def check(entry):
         if "protocol" in i and i["protocol"] not in (
                 "tcp", "udp", "http", "https", "dns", "other"):
             errs.append(f"{where}.protocol")
-        check_str(errs, i, "api", where, max_len=128)
+        check_str(errs, i, "api", where, max_len=128, pattern=API_PATTERN)
+        if ("source" in i) != ("source_class" in i):
+            errs.append(f"{where}.source and source_class must be paired")
+        if "source" in i and i["source"] not in FINGERPRINT_SOURCES:
+            errs.append(f"{where}.source {i['source']!r}")
+        if "source_class" in i:
+            if i["source_class"] not in SOURCE_CLASSES:
+                errs.append(f"{where}.source_class {i['source_class']!r}")
+            elif FINGERPRINT_SOURCES.get(i.get("source")) not in (
+                    None, i["source_class"]):
+                errs.append(f"{where}.source_class does not match source")
         check_str(errs, i, "kind", where, max_len=64)
         if "severity" in i and i["severity"] not in ("low", "medium", "high", "critical"):
             errs.append(f"{where}.severity")
