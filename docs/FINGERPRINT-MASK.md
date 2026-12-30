@@ -31,7 +31,11 @@ cannot subtract paths under a `readonly_root("/")` grant, so
 unless reads are an explicit allowlist (`--allow-ro`, repeatable,
 or profile `allow_read`) and no read/write allow entry covers a
 masked path (ancestor, equal, or inside it — component-wise, so
-`/sys/class/dmi2` does not cover `/sys/class/dmi`). `--best-effort`
+`/sys/class/dmi2` does not cover `/sys/class/dmi`). Allow entries are
+absolutized, `..`-normalized, and symlink-resolved before comparison,
+and the deny set is alias-checked (canonical targets plus sysfs
+class/bus symlink targets), so a symlink or `..` spelling cannot
+re-open a masked source. `--best-effort`
 with a mask enabled is refused: it could launch without Landlock
 and the mask would be unenforced. Unknown mask ids and
 opt-in/opt-out conflicts fail at profile load, so a typo cannot
@@ -97,7 +101,10 @@ merely denied, so the app sees a generic value instead of an error:
 `bhote fingerprint-mask materialize --app <name> --out <dir>`
 writes these files plus `manifest.json` mapping each source to its
 target (the synthetic ID itself is only in the `0600` file, never
-in the manifest or logs). A bind-capable launcher can mount them
+in the manifest or logs; it is created atomically at `0600`, an
+unreadable or malformed persisted ID fails closed instead of
+rotating, and symlinked/non-regular output paths are refused rather
+than followed). A bind-capable launcher can mount them
 read-only today, e.g. systemd:
 
 ```ini

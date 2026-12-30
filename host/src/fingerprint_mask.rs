@@ -25,10 +25,11 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 pub const SCHEMA: &str = "bhote.fingerprint_mask.v1";
 pub const GENERIC_HOSTNAME: &str = "bhote";
@@ -285,6 +286,68 @@ pub fn path_covers(allow: &Path, denied: &Path) -> bool {
     allow == denied || denied.starts_with(allow) || allow.starts_with(denied)
 }
 
+/// Lexically absolutize a path: resolve `.`/`..`, keep symlinks.
+fn lexical_abs(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    let mut out = PathBuf::from("/");
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks in the existing prefix of an absolute path, keeping
+/// any not-yet-existing tail. Used so an allow entry's spelling (symlink
+/// alias, `..`, relative path) cannot slip past the mask comparison.
+fn resolve_path(p: &Path) -> PathBuf {
+    let lex = lexical_abs(p);
+    if let Ok(canon) = fs::canonicalize(&lex) {
+        return canon;
+    }
+    let mut cur = lex.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut resolved) = fs::canonicalize(parent) {
+            for name in tail.iter().rev() {
+                resolved.push(name);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    lex
+}
+
+/// Every path spelling that identifies `denied` at validation time: its
+/// lexical form, its canonical symlink target, and the canonical targets
+/// of direct children (sysfs class/bus entries symlink into /sys/devices,
+/// so allowing the target would re-open the masked alias).
+fn denied_aliases(denied: &str) -> Vec<PathBuf> {
+    let resolved = resolve_path(Path::new(denied));
+    let mut out = BTreeSet::from([lexical_abs(Path::new(denied)), resolved.clone()]);
+    if let Ok(entries) = fs::read_dir(&resolved) {
+        for entry in entries.flatten() {
+            out.insert(resolve_path(&entry.path()));
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Validate that a masked launch is actually enforceable with the
 /// given read/write allowlists. Fail closed with the reason.
 pub fn validate_launch(
@@ -309,10 +372,18 @@ pub fn validate_launch(
         );
     }
     let denied = denied_paths(spec)?;
+    let aliases: Vec<(String, PathBuf)> = denied
+        .iter()
+        .flat_map(|d| {
+            let d = d.to_string();
+            denied_aliases(&d).into_iter().map(move |a| (d.clone(), a))
+        })
+        .collect();
     for (kind, list) in [("allow_read", allow_read), ("allow_write", allow_write)] {
         for allow in list {
-            for d in &denied {
-                if path_covers(allow, Path::new(d)) {
+            let resolved_allow = resolve_path(allow);
+            for (d, alias) in &aliases {
+                if path_covers(&resolved_allow, alias) {
                     bail!(
                         "fingerprint_mask: {kind} path {} would re-open masked source {d}; narrow the allowlist or opt the mask out explicitly",
                         allow.display()
@@ -383,19 +454,83 @@ fn valid_machine_id(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Read a persisted synthetic machine-id if present. A symlink,
+/// non-regular file, or unreadable/malformed file is an error, never
+/// a reason to silently rotate the ID.
+fn read_synthetic_id(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to follow symlink at synthetic machine-id path {}",
+                    path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "synthetic machine-id path {} is not a regular file",
+                    path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("stat existing synthetic machine-id at {}", path.display())
+            });
+        }
+    }
+    let text = fs::read_to_string(path).with_context(|| {
+        format!(
+            "read existing synthetic machine-id at {} (refusing to rotate it)",
+            path.display()
+        )
+    })?;
+    let id = text.trim().to_string();
+    if valid_machine_id(&id) {
+        Ok(Some(id))
+    } else {
+        bail!(
+            "existing synthetic machine-id at {} is malformed; refusing to silently rotate it (delete it to regenerate)",
+            path.display()
+        )
+    }
+}
+
+/// Read/write one normalize output without following a symlink in place.
+fn write_safe(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at {}", path.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open {} without following symlinks", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    file.sync_data().ok();
+    Ok(())
+}
+
 /// Read the persisted per-app synthetic machine-id, or generate and
 /// persist a fresh random one (0600). Never derived from the real
 /// machine-id, so it cannot be correlated back to the host.
 pub fn synthetic_machine_id(path: &Path) -> Result<String> {
-    if let Ok(existing) = fs::read_to_string(path) {
-        let existing = existing.trim().to_string();
-        if valid_machine_id(&existing) {
-            return Ok(existing);
-        }
-        bail!(
-            "existing synthetic machine-id at {} is malformed; refusing to silently rotate it (delete it to regenerate)",
-            path.display()
-        );
+    if let Some(existing) = read_synthetic_id(path)? {
+        return Ok(existing);
     }
     let mut buf = [0u8; 16];
     fs::File::open("/dev/urandom")
@@ -406,9 +541,31 @@ pub fn synthetic_machine_id(path: &Path) -> Result<String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{id}\n"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(id)
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(format!("{id}\n").as_bytes())
+                .with_context(|| format!("write {}", path.display()))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.sync_data().ok();
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_synthetic_id(path)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "synthetic machine-id at {} vanished during creation",
+                    path.display()
+                )
+            }),
+        Err(e) => {
+            Err(e).with_context(|| format!("create synthetic machine-id at {}", path.display()))
+        }
+    }
 }
 
 /// Fragment JSON for `bhote fingerprint-mask show`.
@@ -447,12 +604,37 @@ pub fn materialize(app: &str, out: &Path) -> Result<serde_json::Value> {
     if app.is_empty() || app.contains('/') {
         bail!("invalid app name `{app}`");
     }
-    fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+    match fs::symlink_metadata(out) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing symlink output directory {}", out.display());
+            }
+            if !meta.file_type().is_dir() {
+                bail!("output path {} is not a directory", out.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("stat {}", out.display())),
+    }
     let machine_id = synthetic_machine_id(&out.join("machine-id"))?;
-    fs::write(out.join("os-release"), GENERIC_OS_RELEASE)?;
-    fs::write(out.join("resolv.conf"), GENERIC_RESOLV_CONF)?;
-    fs::write(out.join("hosts"), GENERIC_HOSTS)?;
-    fs::write(out.join("hostname"), format!("{GENERIC_HOSTNAME}\n"))?;
+    write_safe(
+        &out.join("os-release"),
+        GENERIC_OS_RELEASE.as_bytes(),
+        0o644,
+    )?;
+    write_safe(
+        &out.join("resolv.conf"),
+        GENERIC_RESOLV_CONF.as_bytes(),
+        0o644,
+    )?;
+    write_safe(&out.join("hosts"), GENERIC_HOSTS.as_bytes(), 0o644)?;
+    write_safe(
+        &out.join("hostname"),
+        format!("{GENERIC_HOSTNAME}\n").as_bytes(),
+        0o644,
+    )?;
     // UTC tzfile: copy the system zoneinfo so the bind target is a
     // real TZif file, not a symlink a sandbox could resolve outward.
     let utc_src = ["/usr/share/zoneinfo/UTC", "/usr/share/zoneinfo/Etc/UTC"]
@@ -461,7 +643,9 @@ pub fn materialize(app: &str, out: &Path) -> Result<serde_json::Value> {
         .find(|p| p.is_file());
     let localtime = match utc_src {
         Some(src) => {
-            fs::copy(src, out.join("localtime"))?;
+            let bytes =
+                fs::read(src).with_context(|| format!("read UTC zoneinfo {}", src.display()))?;
+            write_safe(&out.join("localtime"), &bytes, 0o644)?;
             "utc"
         }
         None => bail!(
@@ -491,9 +675,10 @@ pub fn materialize(app: &str, out: &Path) -> Result<serde_json::Value> {
     });
     // machine-id is deliberately not echoed into the manifest/log.
     let _ = &machine_id;
-    fs::write(
-        out.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
+    write_safe(
+        &out.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?.as_bytes(),
+        0o644,
     )?;
     Ok(manifest)
 }
@@ -632,9 +817,25 @@ mod tests {
         );
         // Even /usr is too broad: it covers /usr/lib/os-release.
         assert!(validate_launch(&spec, &[PathBuf::from("/usr")], &[], false).is_err());
+        // `..`/`.` spellings are normalized before comparison.
+        assert!(validate_launch(&spec, &[PathBuf::from("/usr/bin/../lib")], &[], false).is_err());
+        assert!(validate_launch(&spec, &[PathBuf::from("/tmp/../usr")], &[], false).is_err());
         // Narrow allowlist passes; disabled spec is unchanged behaviour.
         assert!(validate_launch(&spec, &[PathBuf::from("/usr/bin")], &[], false).is_ok());
         assert!(validate_launch(&FingerprintMaskSpec::default(), &[], &[], true).is_ok());
+    }
+
+    #[test]
+    fn validate_launch_resolves_symlink_aliases() {
+        let base = std::env::temp_dir().join(format!("bhote-fmask-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let link = base.join("sneaky");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let spec = enabled();
+        // A symlink to / would re-open every masked path.
+        assert!(validate_launch(&spec, &[link.clone()], &[], false).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -686,6 +887,30 @@ mod tests {
         // Malformed persisted ID fails closed instead of rotating.
         fs::write(base.join("machine-id"), "not-an-id\n").unwrap();
         assert!(materialize("demo-app", &base).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn materialize_refuses_symlinks_and_unreadable_ids() {
+        let base = std::env::temp_dir().join(format!("bhote-fmask-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim");
+        fs::write(&victim, "do-not-touch\n").unwrap();
+        // Symlinked machine-id must not be read or overwritten.
+        std::os::unix::fs::symlink(&victim, base.join("machine-id")).unwrap();
+        assert!(materialize("demo-app", &base).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
+        fs::remove_file(base.join("machine-id")).unwrap();
+        // Non-regular machine-id is an error, not a rotation.
+        fs::create_dir(base.join("machine-id")).unwrap();
+        assert!(materialize("demo-app", &base).is_err());
+        fs::remove_dir(base.join("machine-id")).unwrap();
+        // Symlinked generic output is refused too.
+        fs::write(base.join("os-release"), "real\n").unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("hosts")).unwrap();
+        assert!(materialize("demo-app", &base).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
         let _ = fs::remove_dir_all(&base);
     }
 
