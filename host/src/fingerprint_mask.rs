@@ -834,7 +834,7 @@ mod tests {
         std::os::unix::fs::symlink("/", &link).unwrap();
         let spec = enabled();
         // A symlink to / would re-open every masked path.
-        assert!(validate_launch(&spec, &[link.clone()], &[], false).is_err());
+        assert!(validate_launch(&spec, std::slice::from_ref(&link), &[], false).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
