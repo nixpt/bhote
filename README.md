@@ -159,6 +159,10 @@ Genuine vs malicious is context, not one signal. NDJSON access events in
 (`bhote.access_event.v1`: declared caps/purpose, lineage, egress after,
 fingerprint sweep count, hidden/obfuscated, canary hit), NDJSON verdicts
 out (`bhote.access_verdict.v1`: score 0-100, classification, reasons).
-Thresholds: <30 genuine, 30-69 suspicious, >=70 malicious; canary hit is
-decisive. `--fail-on malicious|suspicious|never` controls exit code.
+Thresholds: <30 genuine, 30-69 suspicious, >=70 malicious; a canary hit
+floors the score at 90 (malicious) regardless of genuine-looking offsets.
+Events must carry `"schema":"bhote.access_event.v1"`; unknown/misspelled
+fields are rejected rather than silently defaulted. `--fail-on
+malicious|suspicious|never` controls the exit code (other values are
+rejected, never silently treated as `malicious`).
 Fixtures: `fixtures/access_{genuine,malicious}.ndjson`.

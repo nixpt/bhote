@@ -131,7 +131,8 @@ enum Cmd {
         /// Input NDJSON file (default stdin).
         #[arg(long)] input: Option<PathBuf>,
         /// Exit 1 at/above: malicious|suspicious|never.
-        #[arg(long, default_value = "malicious")] fail_on: String,
+        #[arg(long, default_value = "malicious", value_parser = ["malicious", "suspicious", "never"])]
+        fail_on: String,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
