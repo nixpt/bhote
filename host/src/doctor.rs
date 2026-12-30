@@ -395,10 +395,10 @@ fn audit_exec_start(path: &Path, line: &str, issues: &mut Vec<String>) {
     {
         let inner = &words[2];
         let inner_words = split_shell_words(inner);
-        if let Some(inner_exe) = inner_words.first() {
-            if Path::new(inner_exe).is_absolute() {
-                executables.push(inner_exe.clone());
-            }
+        if let Some(inner_exe) = inner_words.first()
+            && Path::new(inner_exe).is_absolute()
+        {
+            executables.push(inner_exe.clone());
         }
     }
     for exe in executables {
