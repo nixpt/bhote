@@ -1,0 +1,6 @@
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1000,"kind":"fingerprint_read","source":"machine_id","comm":"example-app"}
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1001,"kind":"fingerprint_read","path":"/sys/class/dmi/id/product_serial"}
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1002,"kind":"fingerprint_read","path":"/sys/class/net/eth0/address"}
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1003,"kind":"fingerprint_read","source":"gpu_uuid"}
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1010,"kind":"egress","host":"collector.example"}
+{"schema":"bhote.runtime_event.v1","pid":4242,"ts":1011,"kind":"process_exit"}
