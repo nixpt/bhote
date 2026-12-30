@@ -38,6 +38,14 @@ It tunnels only allowlisted authorities, answers `403` for everything else,
 supports no other method, and logs one NDJSON event per connection to
 stderr: `{"kind":"egress_connect","allowed":true,"host":...,"port":...}`.
 
+Resolved addresses are vetted after DNS: only globally routable unicast
+addresses are ever dialed. A name resolving to loopback, RFC1918,
+link-local (including cloud metadata), CGNAT, documentation, multicast, or
+other non-global space is refused (`403`), so an attacker-controlled
+subdomain matching a wildcard entry cannot tunnel to internal services.
+The CONNECT request head is capped at 16 KiB, enforced while reading
+(`431` past the cap), so one long header line cannot grow memory.
+
 ## What does not work yet (fail closed)
 
 `bhote run` **refuses to launch** a `proxy_allowlist` profile. The missing

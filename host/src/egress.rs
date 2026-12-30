@@ -9,10 +9,8 @@
 //! running them isolated or, worse, with `--no-net-ns`, fully networked.
 
 use anyhow::{Context, Result, bail};
-#[cfg(test)]
-use std::io::Read;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::Duration;
 
@@ -150,37 +148,106 @@ fn log_event(allowed: bool, host: &str, port: u16, detail: &str) {
     eprintln!("{event}");
 }
 
-/// Handle one CONNECT request. Returns after the tunnel closes.
-pub fn handle_connect(client: TcpStream, allow: &[AllowEntry]) -> Result<()> {
-    handle_connect_resolving(client, allow, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .with_context(|| format!("resolve {host}:{port}"))?
-            .next()
-            .with_context(|| format!("resolve {host}:{port}: no addresses"))
-    })
+/// True only for globally routable unicast addresses. An allowlisted
+/// hostname (especially a wildcard subdomain someone else controls) must
+/// never resolve into loopback/RFC1918/link-local/etc. and tunnel the
+/// child to internal services, so resolved addresses are vetted here,
+/// after DNS, not just by name.
+pub fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0 // 0.0.0.0/8 "this host"
+                || (o[0] == 100 && (64..128).contains(&o[1])) // 100.64.0.0/10 CGNAT shared space
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 protocol assignments
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 deprecated 6to4 relay
+                || (o[0] == 198 && (18..20).contains(&o[1])) // 198.18.0.0/15 benchmarking
+                || o[0] >= 240) // 240.0.0.0/4 reserved (incl. broadcast)
+        }
+        IpAddr::V6(v6) => {
+            // Global unicast is 2000::/3; everything else (loopback,
+            // unspecified, unique-local fc00::/7, link-local fe80::/10,
+            // multicast, IPv4-mapped/compatible, discard, ...) is out.
+            // Within 2000::/3, still reject documentation and benchmarking.
+            let seg = v6.segments();
+            (seg[0] & 0xe000) == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+                && !(seg[0] == 0x2001 && seg[1] == 0x0002) // 2001:2::/48 benchmarking
+                && !v6.is_multicast()
+        }
+    }
 }
 
+/// Total CONNECT request-head budget (request line + headers).
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+/// Read one header line, enforcing `budget` *while* reading: at most
+/// `budget + 1` bytes are ever allocated for the line, so a single
+/// newline-free flood cannot grow memory before the bound is checked.
+fn read_header_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((*budget + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n > *budget {
+        bail!("CONNECT headers too large (>{MAX_HEADER_BYTES} bytes)");
+    }
+    *budget -= n;
+    Ok(buf)
+}
+
+/// Handle one CONNECT request. Returns after the tunnel closes.
+pub fn handle_connect(client: TcpStream, allow: &[AllowEntry]) -> Result<()> {
+    handle_connect_resolving(
+        client,
+        allow,
+        |host, port| {
+            Ok((host, port)
+                .to_socket_addrs()
+                .with_context(|| format!("resolve {host}:{port}"))?
+                .collect())
+        },
+        false,
+    )
+}
+
+/// `allow_non_global` exists only so tests can tunnel to a loopback echo
+/// server; every production entry point passes `false`.
 fn handle_connect_resolving(
     mut client: TcpStream,
     allow: &[AllowEntry],
-    resolve: impl FnOnce(&str, u16) -> Result<std::net::SocketAddr>,
+    resolve: impl FnOnce(&str, u16) -> Result<Vec<SocketAddr>>,
+    allow_non_global: bool,
 ) -> Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(client.try_clone()?);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
-    // Drain headers up to the blank line (bounded).
-    let mut header_bytes = request_line.len();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        header_bytes += n;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+    let mut budget = MAX_HEADER_BYTES;
+    let request_line = match read_header_line(&mut reader, &mut budget) {
+        Ok(line) => String::from_utf8_lossy(&line).into_owned(),
+        Err(err) => {
+            let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+            return Err(err);
         }
-        if header_bytes > 16 * 1024 {
-            bail!("CONNECT headers too large");
+    };
+    // Drain headers up to the blank line, within the same byte budget.
+    loop {
+        let line = match read_header_line(&mut reader, &mut budget) {
+            Ok(line) => line,
+            Err(err) => {
+                let _ = client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                return Err(err);
+            }
+        };
+        if line.is_empty() || line == b"\r\n" || line == b"\n" {
+            break;
         }
     }
     let mut parts = request_line.split_whitespace();
@@ -202,9 +269,37 @@ fn handle_connect_resolving(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return Ok(());
     }
-    let addr = resolve(&host, port)?;
-    let upstream = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
-        .with_context(|| format!("connect {host}:{port}"))?;
+    // Vet every resolved address: a name that resolves (even partly) to
+    // non-global space is only ever dialed at a global address, and a
+    // name with no global address is refused outright.
+    let resolved = resolve(&host, port)?;
+    let candidates: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|addr| allow_non_global || is_global_ip(addr.ip()))
+        .collect();
+    if candidates.is_empty() {
+        log_event(false, &host, port, "resolved to non-global address only");
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        return Ok(());
+    }
+    let mut last_err = None;
+    let mut upstream = None;
+    for addr in &candidates {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
+            Ok(stream) => {
+                upstream = Some(stream);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let upstream = match upstream {
+        Some(stream) => stream,
+        None => {
+            return Err(last_err.expect("candidates non-empty"))
+                .with_context(|| format!("connect {host}:{port}"));
+        }
+    };
     log_event(true, &host, port, "tunnel established");
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     client.flush()?;
@@ -380,7 +475,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let _ = handle_connect_resolving(stream, &allow, |_, _| Ok(up_addr));
+            let _ = handle_connect_resolving(stream, &allow, |_, _| Ok(vec![up_addr]), true);
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -403,5 +498,101 @@ mod tests {
         let mut echo = [0u8; 4];
         client.read_exact(&mut echo).unwrap();
         assert_eq!(&echo, b"ping");
+    }
+
+    #[test]
+    fn global_ip_vetting() {
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(is_global_ip(ip.parse().unwrap()), "global: {ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.3.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.1.2",
+            "0.0.0.0",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "fc00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_global_ip(ip.parse().unwrap()), "non-global: {ip}");
+        }
+    }
+
+    #[test]
+    fn proxy_refuses_name_resolving_to_private() {
+        // Allowlisted wildcard name resolving to loopback/RFC1918 (the
+        // attacker-subdomain case) must be refused, never dialed.
+        let allow = parse_allowlist(&["*.allowed.example.com".to_string()]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connect_resolving(
+                stream,
+                &allow,
+                |_, port| {
+                    Ok(vec![
+                        SocketAddr::from(([127, 0, 0, 1], port)),
+                        SocketAddr::from(([192, 168, 1, 1], port)),
+                        SocketAddr::from(([169, 254, 169, 254], port)),
+                    ])
+                },
+                false,
+            )
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"CONNECT evil.allowed.example.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("403"), "resp: {resp}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_bounds_header_line_while_reading() {
+        // One newline-free header line far past 16 KiB: refused with 431
+        // without the server buffering the whole line first.
+        let allow = parse_allowlist(&["allowed.example.com".to_string()]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_connect(stream, &allow);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"CONNECT allowed.example.com:443 HTTP/1.1\r\nX-Flood: ")
+            .unwrap();
+        let flood = vec![b'a'; 256 * 1024];
+        let _ = client.write_all(&flood); // server may close early; that is the point
+        let _ = client.shutdown(Shutdown::Write);
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(resp.contains("431"), "resp: {resp:?}");
+        server.join().unwrap();
     }
 }
