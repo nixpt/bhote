@@ -40,6 +40,16 @@ One JSON file per entry, validated by
 - `status` — `active | disputed | retracted | superseded`, with `history[]`
   append-only transitions.
 
+Validate entries with `scripts/validate-registry.py [FILE|DIR ...]`
+(stdlib-only mirror of `registry/schema.json` constraints; signature/id
+crypto verification is the host's job). A directory argument expands
+recursively to its `*.json` entries (`schema.json` skipped), so the
+systemd unit's `validate-registry.py /etc/bhote/registry` shape works.
+`registry/examples/invalid/` holds one violated-constraint fixture per
+file and `scripts/test_validate_registry.py` pins validator/schema sync
+— note that validating this repo's own `registry/` directory therefore
+fails by design (it contains those invalid fixtures).
+
 Example: [`registry/examples/sample-bundle.json`](../registry/examples/sample-bundle.json)
 (built from `fixtures/sample_bundle`, unsigned fixture key — illustrative only).
 
