@@ -1,7 +1,6 @@
 # Install gate — Play Protect for Linux
 
-Every MuseRunner update gets scanned by Play Protect before install on
-Android. Linux has fragments (fwupd, PackageKit, Discover) but no
+Every Android app update gets scanned by Play Protect before install. Linux has fragments (fwupd, PackageKit, Discover) but no
 equivalent pre-install gate for tarballs, AppImages, and loose binaries.
 `bhote gate` is that gate, bhote-shaped: inspect before install, never
 execute the artifact, verdict with reasons.
