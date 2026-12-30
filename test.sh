@@ -2,8 +2,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-CRUSH_RUN="${CRUSH_RUN:-/home/antigravity/nixpt/crush-ast/target/release/crush-run}"
+# Default to crush-run on PATH; override with CRUSH_RUN=/path/to/crush-run.
+CRUSH_RUN="${CRUSH_RUN:-crush-run}"
+if ! command -v "$CRUSH_RUN" >/dev/null 2>&1; then
+  echo "crush-run not found: $CRUSH_RUN (install Crush or set CRUSH_RUN=/path/to/crush-run)" >&2
+  exit 1
+fi
 DEPS_DIR="${DEPS_DIR:-$HOME/.cache/crush-pkg/git/github.com}"
+
+# Fresh machine: fetch locked deps into the crush-pkg cache if none are there yet.
+if [ ! -d "$DEPS_DIR" ] || [ -z "$(find "$DEPS_DIR" -maxdepth 3 -type d -name src -print -quit 2>/dev/null)" ]; then
+  if command -v crush-pkg >/dev/null 2>&1; then
+    echo "fetching dependencies with crush-pkg check..."
+    (cd "$ROOT" && crush-pkg check --message-format json >/dev/null)
+  fi
+fi
 
 LIBS=(-L "$ROOT/src")
 if [ -d "$DEPS_DIR" ]; then
@@ -11,8 +24,9 @@ if [ -d "$DEPS_DIR" ]; then
   while IFS= read -r d; do
     LIBS+=(-L "$d")
   done < <(find "$DEPS_DIR" -maxdepth 3 -type d -name src | sort)
-else
-  echo "missing dependency directory: $DEPS_DIR (run crush-pkg check or set DEPS_DIR)" >&2
+fi
+if [ "${#LIBS[@]}" -eq 2 ]; then
+  echo "no dependency checkouts under $DEPS_DIR (run crush-pkg check in $ROOT, or set DEPS_DIR)" >&2
   exit 1
 fi
 

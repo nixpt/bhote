@@ -101,7 +101,8 @@ crush-run run $LIBS --fs-read-only --fs-root ./fixtures/sample_bundle --crypto -
 # 4. Render table/markdown/csv/html/ndjson reports via crush-essentials
 crush-run run $LIBS --fs-read-only --fs-root /tmp --max-steps 5000000 capsules/report.crush -- --format table scan.json < /dev/null
 
-# Full suite
+# Full suite (defaults to crush-run on PATH, override with CRUSH_RUN=/path/to/crush-run;
+# fetches locked deps via crush-pkg check if the dependency cache is empty)
 ./test.sh
 ```
 
