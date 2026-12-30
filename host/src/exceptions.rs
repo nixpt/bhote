@@ -657,10 +657,11 @@ pub fn load_verifying_key(spec: &str) -> Result<VerifyingKey> {
 
 fn parse_key_material(raw: &[u8]) -> Result<[u8; 32]> {
     let text = std::str::from_utf8(raw).ok().map(str::trim);
-    if let Some(hex) = text {
-        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return hex_decode::<32>(hex);
-        }
+    if let Some(hex) = text
+        && hex.len() == 64
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return hex_decode::<32>(hex);
     }
     if raw.len() == 32 {
         let mut out = [0u8; 32];
@@ -688,7 +689,7 @@ fn hex_decode<const N: usize>(text: &str) -> Result<[u8; N]> {
     }
     let bytes = trimmed.as_bytes();
     let mut out = [0u8; N];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(pair[0]).ok_or_else(|| anyhow!("non-hex character"))?;
         let lo = hex_nibble(pair[1]).ok_or_else(|| anyhow!("non-hex character"))?;
         out[i] = (hi << 4) | lo;

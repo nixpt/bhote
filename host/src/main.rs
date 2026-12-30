@@ -750,6 +750,7 @@ fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
