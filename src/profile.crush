@@ -31,6 +31,7 @@ pub fn profile_schema() {
     fields["drop_capabilities"] = schema.s_array(schema.s_string());
     fields["namespaces"] = schema.s_array(schema.s_string());
     fields["env_clear"] = schema.s_bool();
+    fields["env_allow"] = schema.s_array(schema.s_string());
     fields["path_env"] = schema.s_string();
     fields["cgroup"] = cg_schema;
     let req = ["schema", "min_zandbox_version", "target", "mode", "net_ns", "egress_mode", "allow_egress", "readonly_root", "allow_write", "deny_read", "seccomp", "drop_capabilities", "namespaces", "env_clear", "path_env", "cgroup"];
@@ -87,7 +88,14 @@ pub fn build_profile(name, data_dir, allow_egress, mode) {
     p["seccomp"] = "default";
     p["drop_capabilities"] = [];
     p["namespaces"] = ["pid", "ipc", "uts", "user", "mount", "net"];
+    // Default-deny child environment: env_clear scrubs the caller
+    // environment (session/desktop, USER, LANG/LC_*, TZ, SSH_*,
+    // CI, *_PROXY, LD_PRELOAD, NODE_OPTIONS, container markers);
+    // env_allow declares passthroughs by name — emitted empty, so
+    // the child gets only the synthetic PATH unless the caller
+    // adds --env-allow at launch.
     p["env_clear"] = true;
+    p["env_allow"] = [];
     p["path_env"] = "/usr/local/bin:/usr/bin:/bin";
     p["cgroup"] = {"pids_max": pids_max, "memory_max_mb": mem_max_mb, "cpu_quota_pct": cpu_quota_pct};
     return p;

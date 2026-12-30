@@ -23,6 +23,7 @@ mod yara;
 mod signing;
 mod trap;
 mod destructive;
+mod env_scrub;
 mod guards;
 mod injection;
 mod safe_exec;
@@ -62,8 +63,10 @@ enum Cmd {
         /// Optional SHA-256 hex digest pinned for the target executable.
         #[arg(long)]
         verify_sha256: Option<String>,
-        /// Pass through an environment variable from the caller (repeatable).
-        #[arg(long)]
+        /// Pass through one environment variable from the caller
+        /// (repeatable). The child environment is default-deny:
+        /// only a synthetic PATH plus declared passthroughs.
+        #[arg(long, alias = "env-allow")]
         allow_env: Vec<String>,
         /// Add a read-write Landlock directory (repeatable).
         #[arg(long)]
@@ -100,8 +103,10 @@ enum Cmd {
         /// Directory where the shim is written (default: ~/.local/bin).
         #[arg(long)]
         bin_dir: Option<PathBuf>,
-        /// Pass through an environment variable (repeatable).
-        #[arg(long)]
+        /// Pass through one environment variable (repeatable).
+        /// The child environment is default-deny: only a synthetic
+        /// PATH plus declared passthroughs.
+        #[arg(long, alias = "env-allow")]
         allow_env: Vec<String>,
         /// Add a read-write Landlock directory (repeatable).
         #[arg(long)]
@@ -429,6 +434,13 @@ enum Cmd {
         /// deleted (repeatable).
         #[arg(long)]
         protect_env: Vec<String>,
+        /// Pass through one environment variable from the caller
+        /// (repeatable). The child environment is default-deny:
+        /// only a synthetic PATH plus declared passthroughs, so
+        /// session/locale/SSH/CI/proxy/preload/container markers
+        /// and exported secrets do not reach the command.
+        #[arg(long = "env-allow", alias = "allow-env")]
+        env_allow: Vec<String>,
         /// Command and arguments to run.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
@@ -545,8 +557,10 @@ enum SessionCmd {
         /// Optional SHA-256 hex digest pinned for the target executable.
         #[arg(long)]
         verify_sha256: Option<String>,
-        /// Pass through an environment variable from the caller (repeatable).
-        #[arg(long)]
+        /// Pass through one environment variable from the caller
+        /// (repeatable). The child environment is default-deny:
+        /// only a synthetic PATH plus declared passthroughs.
+        #[arg(long, alias = "env-allow")]
         allow_env: Vec<String>,
         /// Add a read-write Landlock directory (repeatable).
         #[arg(long)]
@@ -678,8 +692,15 @@ struct ProfileSpec {
     seccomp: String,
     #[serde(default)]
     namespaces: Vec<String>,
-    #[serde(default)]
+    /// Default-deny child environment. Defaults to true when the
+    /// field is absent: a profile that says nothing about the
+    /// environment must not silently inherit the caller's.
+    #[serde(default = "default_true")]
     env_clear: bool,
+    /// Caller variables the profile declares as passthrough into
+    /// the scrubbed child environment (union with `--env-allow`).
+    #[serde(default)]
+    env_allow: Vec<String>,
     #[serde(default = "default_path_env")]
     path_env: String,
     #[serde(default)]
@@ -711,8 +732,12 @@ fn default_seccomp() -> String {
     "default".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_path_env() -> String {
-    "/usr/local/bin:/usr/bin:/bin".to_string()
+    env_scrub::DEFAULT_PATH.to_string()
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -867,11 +892,22 @@ fn build_zandbox_profile(
     }
 
     if spec.env_clear {
-        p = p.env_clear().env("PATH", &spec.path_env);
+        // Default-deny: synthetic PATH plus declared passthroughs
+        // only (profile `env_allow` union CLI `--env-allow`).
+        // Session/locale/SSH/CI/proxy/preload/container markers
+        // and exported secrets never reach the child undeclared.
+        let mut allow: Vec<String> = spec.env_allow.clone();
         for key in allow_env {
-            if let Some(val) = std::env::var_os(key) {
-                p = p.env(key, val);
+            if !allow.contains(key) {
+                allow.push(key.clone());
             }
+        }
+        if let Err(bad) = env_scrub::validate_allow(allow.iter().map(String::as_str)) {
+            bail!("invalid environment passthrough name `{bad}`");
+        }
+        p = p.env_clear();
+        for (key, val) in env_scrub::scrubbed_env_from_caller(&allow, &spec.path_env) {
+            p = p.env(key, val);
         }
     }
 
@@ -1979,6 +2015,7 @@ fn cmd_safe_exec(
     mode: Option<String>,
     protect: Vec<String>,
     protect_env: Vec<String>,
+    env_allow: Vec<String>,
     command: Vec<String>,
 ) -> Result<ExitCode> {
     // Clap's trailing_var_arg keeps a leading `--` in some positions;
@@ -1989,6 +2026,9 @@ fn cmd_safe_exec(
     };
     if command.is_empty() {
         bail!("safe-exec: no command given");
+    }
+    if let Err(bad) = env_scrub::validate_allow(env_allow.iter().map(String::as_str)) {
+        bail!("safe-exec: invalid --env-allow name `{bad}`");
     }
     let mode = match mode {
         Some(m) => safe_exec::Mode::parse(&m)
@@ -2018,9 +2058,25 @@ fn cmd_safe_exec(
             return Ok(ExitCode::from(99));
         }
     }
+    // Name the fingerprint fields being closed (names only,
+    // never values) so the scrub is visible, not silent.
+    let scrubbed = env_scrub::scrubbed_fingerprint_names(std::env::vars_os(), &env_allow);
+    if !scrubbed.is_empty() {
+        eprintln!(
+            "safe-exec: scrubbed environment ({}) — declare --env-allow NAME to pass one through",
+            scrubbed.join(", ")
+        );
+    }
     use std::os::unix::process::CommandExt;
+    // Default-deny environment in every mode (including `off`,
+    // which only skips the scan): synthetic PATH plus declared
+    // `--env-allow` passthroughs. The caller's session/locale/
+    // SSH/CI/proxy/preload/container markers and exported secrets
+    // do not reach the command.
     let err = std::process::Command::new(&command[0])
         .args(&command[1..])
+        .env_clear()
+        .envs(env_scrub::scrubbed_env_from_caller(&env_allow, ""))
         .exec();
     bail!("safe-exec: exec {}: {err}", command[0])
 }
@@ -2230,8 +2286,9 @@ fn main() -> ExitCode {
             mode,
             protect,
             protect_env,
+            env_allow,
             command,
-        } => cmd_safe_exec(mode, protect, protect_env, command),
+        } => cmd_safe_exec(mode, protect, protect_env, env_allow, command),
         Cmd::InputWatch { action, allow, json, paths } =>
             input_watch::cmd_input_watch(&action, &paths, &allow, json),
         Cmd::SnapshotBaseline {
@@ -2276,8 +2333,33 @@ mod tests {
         assert_eq!(spec.schema, SCHEMA_V1);
         assert!(spec.net_ns);
         assert!(spec.readonly_root);
+        assert!(spec.env_clear);
+        assert!(spec.env_allow.is_empty());
         let p = build_zandbox_profile(&spec, &[], &[], &[], None, false, false).unwrap();
         assert!(p.is_strict());
+    }
+
+    #[test]
+    fn profile_env_defaults_to_scrubbed() {
+        // No env fields at all: default-deny, synthetic PATH, no
+        // passthrough. An explicit env_allow is carried through.
+        let spec: ProfileSpec =
+            serde_json::from_str(r#"{"schema":"bhote.zandbox_profile.v1","target":"demo"}"#)
+                .unwrap();
+        assert!(spec.env_clear);
+        assert!(spec.env_allow.is_empty());
+        assert_eq!(spec.path_env, env_scrub::DEFAULT_PATH);
+        let spec: ProfileSpec = serde_json::from_str(
+            r#"{"schema":"bhote.zandbox_profile.v1","target":"demo","env_allow":["TERM"]}"#,
+        )
+        .unwrap();
+        assert_eq!(spec.env_allow, ["TERM"]);
+        // Invalid passthrough names fail closed at profile build.
+        let bad: ProfileSpec = serde_json::from_str(
+            r#"{"schema":"bhote.zandbox_profile.v1","target":"demo","env_allow":["A=B"]}"#,
+        )
+        .unwrap();
+        assert!(build_zandbox_profile(&bad, &[], &[], &[], None, false, false).is_err());
     }
 
     #[test]

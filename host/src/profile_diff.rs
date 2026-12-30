@@ -56,6 +56,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "drop_capabilities",
     "namespaces",
     "env_clear",
+    "env_allow",
     "path_env",
     "cgroup",
 ];
@@ -243,12 +244,46 @@ fn compare_field(
             }
         }
         "env_clear" => {
-            let old_b = bool_field(before, key)?;
-            let new_b = bool_field(after, key)?;
+            // Absent means scrubbed (the host defaults env_clear
+            // to true), so absent -> false is a widening and
+            // absent -> true is no change in posture.
+            let old_b = before.get(key).and_then(Value::as_bool).unwrap_or(true);
+            let new_b = after.get(key).and_then(Value::as_bool).unwrap_or(true);
             match (old_b, new_b) {
-                (true, false) => push_widen!("environment is no longer cleared".into()),
+                (true, false) => push_widen!(
+                    "environment scrub removed: child inherits the caller environment".into()
+                ),
                 (false, true) => push_narrow!("environment clearing enabled".into()),
-                _ => push_changed!("env_clear changed".into()),
+                _ => {}
+            }
+        }
+        "env_allow" => {
+            // Declared passthroughs into the scrubbed child
+            // environment: each addition re-opens one variable
+            // (a fingerprint field when it is a known marker),
+            // each removal narrows.
+            let old_allow: BTreeSet<String> = str_list(before, key)?.into_iter().collect();
+            let new_allow: BTreeSet<String> = str_list(after, key)?.into_iter().collect();
+            for name in new_allow.difference(&old_allow) {
+                let reason = if crate::env_scrub::is_fingerprint_env(name) {
+                    format!("environment passthrough added (fingerprint field): {name}")
+                } else {
+                    format!("environment passthrough added: {name}")
+                };
+                widened.push(Change {
+                    field: key.to_string(),
+                    before: json!(false),
+                    after: json!(true),
+                    reason,
+                });
+            }
+            for name in old_allow.difference(&new_allow) {
+                narrowed.push(Change {
+                    field: key.to_string(),
+                    before: json!(true),
+                    after: json!(false),
+                    reason: format!("environment passthrough removed: {name}"),
+                });
             }
         }
         "seccomp" => {
@@ -561,6 +596,7 @@ mod tests {
             "drop_capabilities": [],
             "namespaces": ["pid", "ipc", "uts", "user", "mount", "net"],
             "env_clear": true,
+            "env_allow": [],
             "path_env": "/usr/bin:/bin",
             "cgroup": {"pids_max": 128, "memory_max_mb": 512, "cpu_quota_pct": 100}
         })
@@ -658,6 +694,45 @@ mod tests {
         let r = diff_profiles(&before, &after).unwrap();
         assert!(!r.ok);
         assert_eq!(r.widened[0].field, "min_zandbox_version");
+    }
+
+    #[test]
+    fn env_scrub_removal_and_passthrough_are_widening() {
+        // Removing the scrub (env_clear true -> false, or absent
+        // -> false: absent defaults to scrubbed) widens.
+        let mut after = base();
+        after["env_clear"] = json!(false);
+        let r = diff_profiles(&base(), &after).unwrap();
+        assert!(!r.ok);
+        assert!(r.widened.iter().any(|c| c.field == "env_clear"));
+        let mut before = base();
+        before.as_object_mut().unwrap().remove("env_clear");
+        let r = diff_profiles(&before, &after).unwrap();
+        assert!(r.widened.iter().any(|c| c.field == "env_clear"));
+        // Absent -> explicit true is the same posture: no change.
+        let r = diff_profiles(&before, &base()).unwrap();
+        assert!(r.ok && r.widened.is_empty() && r.changed.is_empty());
+        // Adding a passthrough widens; a fingerprint field is
+        // named as such. Removing one narrows.
+        let mut after = base();
+        after["env_allow"] = json!(["TERM", "USER", "LC_MESSAGES"]);
+        let r = diff_profiles(&base(), &after).unwrap();
+        assert!(!r.ok);
+        assert_eq!(
+            r.widened.iter().filter(|c| c.field == "env_allow").count(),
+            3
+        );
+        assert!(
+            r.widened
+                .iter()
+                .any(|c| c.reason.contains("fingerprint field") && c.reason.contains("USER"))
+        );
+        let r = diff_profiles(&after, &base()).unwrap();
+        assert!(r.ok);
+        assert_eq!(
+            r.narrowed.iter().filter(|c| c.field == "env_allow").count(),
+            3
+        );
     }
 
     #[test]

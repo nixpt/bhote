@@ -41,7 +41,7 @@ echo "--- caps: src/main.crush ---"
 echo ""
 echo "=== 2. profile_emit.crush (zero host caps, semver + schema validated) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --max-steps 5000000 "$ROOT/capsules/profile_emit.crush" demo-app /var/lib/demo-app < /dev/null | tee /tmp/bhote_profile.json
-python3 -c 'import json; d=json.load(open("/tmp/bhote_profile.json")); assert d["net_ns"] is True and d["readonly_root"] is True and d["min_zandbox_version"]=="0.2.0" and d["drop_capabilities"]==[]; print("OK profile_emit app")'
+python3 -c 'import json; d=json.load(open("/tmp/bhote_profile.json")); assert d["net_ns"] is True and d["readonly_root"] is True and d["min_zandbox_version"]=="0.2.0" and d["drop_capabilities"]==[] and d["env_clear"] is True and d["env_allow"]==[] and d["path_env"]=="/usr/local/bin:/usr/bin:/bin"; print("OK profile_emit app")'
 "$CRUSH_RUN" run "${LIBS[@]}" --max-steps 5000000 "$ROOT/capsules/profile_emit.crush" bhote-scan "" scanner < /dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["allow_write"]==[] and d["cgroup"]["pids_max"]==16; print("OK profile_emit scanner")'
 if "$CRUSH_RUN" run "${LIBS[@]}" --max-steps 5000000 "$ROOT/capsules/profile_emit.crush" bad-app "" invalid_mode < /dev/null > /tmp/bhote_bad_profile.json 2>/dev/null; then
   echo "ERROR: expected invalid mode to fail schema validation" >&2

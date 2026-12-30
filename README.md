@@ -71,7 +71,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `exceptions keygen\|sign\|verify` | Signed, expiring finding exceptions |
 | `scan-injection` | Agent-content injection scanner |
 | `scan-destructive` | Destructive command/code scanner |
-| `safe-exec` | Scan then exec; exit 99 when blocked |
+| `safe-exec` | Scan then exec with a default-deny (scrubbed) environment; exit 99 when blocked |
 | `snapshot-baseline` | Age out stale ungoverned snapper snapshots |
 | `scan-yara` | YARA-X rules scan (optional `yara` feature) |
 
@@ -109,7 +109,8 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - **Zero network grant** on every `bhote` capsule (`--net`, `--tcp`, `--process`, `--polyglot`, `--fs` write are never granted).
 - **Read-only confinement** via `crush-run --fs-read-only --fs-root <target> --crypto`.
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
-- **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
+- **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, added `env_allow` passthroughs, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
+- **Environment scrub (default-deny):** guarded children (`safe-exec`, and `run`/`session run` under a profile) do not inherit the caller's environment. The child gets a synthetic `PATH` (`/usr/local/bin:/usr/bin:/bin`, or the profile's `path_env`) plus only the variables the caller declares by name (`--env-allow NAME`, repeatable; `--allow-env` is the same flag; profiles may also declare `env_allow`). That closes the environment fingerprint fields at runtime — display server/desktop (`XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`), `USER`, locale/timezone (`LANG`, `LC_*`, `TZ`), `SSH_*`, CI markers, `*_PROXY`, code-injection hooks (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`), and container markers (`container`, `FLATPAK_ID`, `SNAP`) — and keeps exported secrets out of the child. Declaring a variable re-opens exactly that field; a declared variable that is unset stays absent. Profiles that omit `env_clear` default to scrubbed; only an explicit `env_clear: false` inherits, and `profile-diff` flags that (and any added `env_allow` entry) as widening.
 - **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion. Fingerprint findings become per-source rules (`fingerprint_<source>`), and a report's `fingerprint_sweep_count`/`fingerprint_sources` ride along as SARIF run properties (and a summary line in text reports).
 - **Preflight diagnostics:** `bhote doctor [--json] [--strict] [--systemd-dir <dir>]` probes Landlock ABI, seccomp support, user namespaces, cgroup v2 controllers, and audits installed `bhote*.service`/`.timer` units (missing `ExecStart`, non-executable targets, shell-wrapped commands). Fails on missing Landlock/seccomp (or disabled userns for non-root), warns on optional cgroup/userns gaps, and with `--strict` also exits 1 on warnings.
 - **Hash-chained session ledger:** `bhote session run` records a `start` entry before spawning the sandboxed child and an `exit` entry after it (command, resolved executable SHA-256, profile target/SHA-256, cwd, uid, runner pid, timestamps, duration, exit code/signal/timeout/error). Entries are single-write NDJSON lines with `seq`, `prev_hash`, and a canonical SHA-256 `hash` over the entry; `bhote session verify [--expect-head <hash>]` detects edits, reordering, insertions, missing exits, and (when the head is pinned externally) truncation. Writes use `0600` ledger files and a short-lived lock file; the chain is tamper-evident, not tamper-proof, so publish the head hash separately if truncation matters.
@@ -237,11 +238,17 @@ with `--json`.
   interpreter points at, e.g. `python3 install.py`) with
   `scan-destructive`, then execs it. Blocks with exit `99` on hard-deny;
   `--mode deny` also blocks warnings, `--mode warn` only reports,
-  `--mode off` is the escape route (`SAFE_EXEC_MODE` sets the default).
+  `--mode off` skips the scan (`SAFE_EXEC_MODE` sets the default). In
+  every mode the child environment is scrubbed default-deny: synthetic
+  `PATH` only, plus `--env-allow NAME` passthroughs declared by name
+  (e.g. `--env-allow HOME --env-allow TERM` for a tool that needs
+  them). Session/locale/SSH/CI/proxy/preload/container markers and
+  exported secrets do not reach the command.
 
   ```bash
   bhote safe-exec -- python3 install.py
   bhote safe-exec --mode deny -- bash setup.sh
+  bhote safe-exec --env-allow HOME --env-allow TERM -- make test
   ```
 
 - **`bhote snapshot-baseline`** — ages out stale *ungoverned* snapper
@@ -271,7 +278,7 @@ cargo test --manifest-path host/Cargo.toml
 crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/my-app-data app < /dev/null > /tmp/my-app.json
 
 # 2. Run inside zandbox 0.2.0 with a 10s kill leash (fail-closed by default)
-./host/target/release/bhote run --profile /tmp/my-app.json --timeout-ms 10000 --allow-env API_KEY -- /path/to/app
+./host/target/release/bhote run --profile /tmp/my-app.json --timeout-ms 10000 --env-allow API_KEY -- /path/to/app
 
 # 3. Install a SHA-256-pinned PATH shim (default: ~/.local/bin/<name>)
 ./host/target/release/bhote wrap my-app --profile /tmp/my-app.json -- /path/to/app
