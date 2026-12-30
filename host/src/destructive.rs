@@ -276,7 +276,28 @@ fn scan_segment(
     for (i, tok) in tokens.iter().enumerate() {
         let cmd = basename(tok);
         let at = seg_offset + segment.find(tok.as_str()).unwrap_or(0);
+        // `find … -exec rm … {} +` is classified by its roots in
+        // scan_find; the plain rm scan would only add a duplicate
+        // scoped warning for the literal `{}` target. Only suppress
+        // when every rm target is the found path — a fixed sensitive
+        // target beside `{}` must still deny on its own.
+        let in_find_exec = {
+            let mut j = i;
+            while j > 0 && matches!(basename(&tokens[j - 1]), "sudo" | "env") {
+                j -= 1;
+            }
+            j > 0
+                && matches!(
+                    tokens[j - 1].as_str(),
+                    "-exec" | "-execdir" | "-ok" | "-okdir"
+                )
+                && tokens[i + 1..]
+                    .iter()
+                    .filter(|t| !t.starts_with('-') && !matches!(t.as_str(), "+" | "\\" | ";"))
+                    .all(|t| t.contains("{}"))
+        };
         match cmd {
+            "rm" if in_find_exec => {}
             "rm" => scan_rm(content, at, &tokens[i + 1..], protect, findings),
             "find" => scan_find(content, at, &tokens[i + 1..], protect, findings),
             "mkfs" => findings.push(Finding::new(
@@ -385,6 +406,46 @@ fn scan_rm(
     }
 }
 
+/// Predicates that consume the following token as an argument, so a
+/// pattern/value is never mistaken for a root or an action
+/// (`find . -name -delete` searches for a file named `-delete`).
+const FIND_ARG_PREDICATES: &[&str] = &[
+    "-name",
+    "-iname",
+    "-lname",
+    "-ilname",
+    "-path",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-type",
+    "-xtype",
+    "-mtime",
+    "-atime",
+    "-ctime",
+    "-mmin",
+    "-amin",
+    "-cmin",
+    "-newer",
+    "-anewer",
+    "-cnewer",
+    "-used",
+    "-size",
+    "-perm",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-fstype",
+    "-printf",
+    "-fprint",
+    "-fprint0",
+    "-fls",
+    "-maxdepth",
+    "-mindepth",
+    "-context",
+];
+
 fn scan_find(
     content: &str,
     at: usize,
@@ -392,26 +453,220 @@ fn scan_find(
     protect: &Protect,
     findings: &mut Vec<Finding>,
 ) {
-    if !rest.iter().any(|t| t == "-delete") {
-        return;
+    let mut i = 0;
+    // Global options come before the roots: -H/-L/-P (symlink policy),
+    // -D <debugopts>, -O<level> / -O <level>. Without skipping these,
+    // `find -L "$HOME" -delete` found no roots and reported clean.
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-H" | "-L" | "-P" => i += 1,
+            "-D" | "-O" => i += 2,
+            t if (t.starts_with("-D") || t.starts_with("-O")) && t.len() > 2 => i += 1,
+            _ => break,
+        }
     }
-    // Roots are the leading non-flag tokens.
-    let roots: Vec<&String> = rest.iter().take_while(|t| !t.starts_with('-')).collect();
-    for root in roots {
-        let class = classify_shell_target(root, protect);
-        let kind = match class {
-            Target::Deny => "find-delete-sensitive",
-            Target::Warn => "find-delete-scoped",
-        };
-        let reason = match class {
-            Target::Deny => {
-                format!("find -delete rooted at a home/root/protected path ({root})")
+    // Roots: leading tokens that do not start the expression.
+    let mut roots: Vec<&str> = Vec::new();
+    while i < rest.len()
+        && !rest[i].starts_with('-')
+        && !matches!(rest[i].as_str(), "(" | ")" | "!" | ",")
+    {
+        roots.push(rest[i].as_str());
+        i += 1;
+    }
+    // No root supplied: find defaults to the current directory, so
+    // `find -delete` is a recursive delete of `.`.
+    if roots.is_empty() {
+        roots.push(".");
+    }
+
+    let mut delete = false;
+    let mut exec_cmds: Vec<Vec<String>> = Vec::new();
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        match tok {
+            "-delete" => {
+                delete = true;
+                i += 1;
             }
-            Target::Warn => {
-                format!("find -delete on a scoped path ({root}) — review manually")
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                // Command runs to `;`/`+`. The segment tokenizer
+                // already split on `;`, so a `\;` terminator arrives
+                // as a trailing `\` token or not at all.
+                let mut cmd = Vec::new();
+                i += 1;
+                while i < rest.len() && !matches!(rest[i].as_str(), ";" | "\\;" | "\\" | "+") {
+                    cmd.push(rest[i].clone());
+                    i += 1;
+                }
+                i += 1; // terminator, if present
+                if !cmd.is_empty() {
+                    exec_cmds.push(cmd);
+                }
             }
+            // -fprintf takes a file and a format.
+            "-fprintf" => i += 3,
+            t if FIND_ARG_PREDICATES.contains(&t) => i += 2,
+            _ => i += 1,
+        }
+    }
+
+    if delete {
+        for root in &roots {
+            let class = classify_shell_target(root, protect);
+            let (kind, reason) = match class {
+                Target::Deny => (
+                    "find-delete-sensitive",
+                    format!("find -delete rooted at a home/root/protected path ({root})"),
+                ),
+                Target::Warn => (
+                    "find-delete-scoped",
+                    format!("find -delete on a scoped path ({root}) — review manually"),
+                ),
+            };
+            push(findings, content, at, class, kind, reason);
+        }
+    }
+    for cmd in &exec_cmds {
+        scan_find_exec(content, at, cmd, &roots, protect, findings);
+    }
+}
+
+/// Unwrap `sudo`/`env` prefixes (with their flag values and
+/// assignments) from an `-exec` command, returning the real argv.
+fn unwrap_exec_cmd(cmd: &[String]) -> &[String] {
+    let mut rest = cmd;
+    loop {
+        let Some((prog, args)) = rest.split_first() else {
+            return rest;
         };
-        push(findings, content, at, class, kind, reason);
+        match basename(prog) {
+            "sudo" => {
+                let mut i = 0;
+                while i < args.len() {
+                    let a = args[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(
+                        a,
+                        "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-t" | "-U"
+                    ) {
+                        i += 2;
+                    } else if a.starts_with('-') || a.contains('=') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest = &args[i.min(args.len())..];
+            }
+            "env" => {
+                let mut i = 0;
+                while i < args.len() {
+                    let a = args[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(a, "-u" | "--unset" | "-C" | "--chdir") {
+                        i += 2;
+                    } else if a.starts_with('-') || a.contains('=') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                rest = &args[i.min(args.len())..];
+            }
+            _ => return rest,
+        }
+    }
+}
+
+/// `find <root> -exec <cmd> … {} +`: find supplies the recursion, so
+/// a delete/permissions command aimed at `{}` is a recursive
+/// operation rooted at the find roots — classify by root, not by the
+/// literal `{}` token (which alone only warned, even for `find /`).
+fn scan_find_exec(
+    content: &str,
+    at: usize,
+    cmd: &[String],
+    roots: &[&str],
+    protect: &Protect,
+    findings: &mut Vec<Finding>,
+) {
+    let cmd = unwrap_exec_cmd(cmd);
+    let Some((prog, args)) = cmd.split_first() else {
+        return;
+    };
+    let prog = basename(prog);
+    // A shell -c payload arrives pre-tokenized; look for the delete
+    // command inside it (`sh -c 'rm -rf "$1"' _ {}`).
+    let (effective_prog, effective_args): (&str, &[String]) =
+        if matches!(prog, "sh" | "bash" | "zsh" | "fish") {
+            match args.iter().position(|a| a == "-c") {
+                Some(c) => {
+                    let inner = &args[c + 1..];
+                    match inner
+                        .iter()
+                        .position(|a| matches!(basename(a), "rm" | "shred" | "chmod" | "chown"))
+                    {
+                        Some(p) => (basename(&inner[p]), &inner[p + 1..]),
+                        None => return,
+                    }
+                }
+                None => return,
+            }
+        } else {
+            (prog, args)
+        };
+    let aims_at_found = cmd.iter().any(|a| a.contains("{}"));
+    if !aims_at_found {
+        return; // fixed target: the plain rm/chmod scan already covers it
+    }
+    match effective_prog {
+        // find recurses, so even non-recursive rm/shred on {} deletes
+        // everything under the roots.
+        "rm" | "shred" => {
+            for root in roots {
+                let class = classify_shell_target(root, protect);
+                let (kind, reason) = match class {
+                    Target::Deny => (
+                        "find-exec-delete-sensitive",
+                        format!(
+                            "find -exec {effective_prog} rooted at a home/root/protected path ({root})"
+                        ),
+                    ),
+                    Target::Warn => (
+                        "find-exec-delete-scoped",
+                        format!(
+                            "find -exec {effective_prog} on a scoped path ({root}) — review manually"
+                        ),
+                    ),
+                };
+                push(findings, content, at, class, kind, reason);
+            }
+        }
+        "chmod" | "chown" => {
+            let recursive = effective_args.iter().any(|t| {
+                t == "--recursive"
+                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('R'))
+            });
+            if recursive {
+                for root in roots {
+                    findings.push(Finding::new(
+                        Level::Warn,
+                        content,
+                        at,
+                        "find-exec-recursive-permissions",
+                        &format!(
+                            "find -exec {effective_prog} -R rooted at ({root}) — review manually"
+                        ),
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -420,6 +675,10 @@ fn scan_find(
 const APIS: &[&str] = &[
     "shutil.rmtree",
     "rmtree",
+    // Longest first: `fs.promises.rm` must win over any shorter match.
+    // `.promises.rm` also catches `require('fs').promises.rm`.
+    "fs.promises.rm",
+    ".promises.rm",
     "fs.rmSync",
     "fs.rm",
     "rmSync",
@@ -427,6 +686,16 @@ const APIS: &[&str] = &[
     "FileUtils.rm_rf",
     "rm_rf",
 ];
+
+/// Node recursive-delete options, tolerant of whitespace and quoted
+/// keys: `{recursive: true}`, `{ recursive : true }`,
+/// `{"recursive": true}`.
+fn has_recursive_true(arg: &str) -> bool {
+    let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("recursive:true")
+        || compact.contains("\"recursive\":true")
+        || compact.contains("'recursive':true")
+}
 
 fn scan_apis(content: &str, protect: &Protect, findings: &mut Vec<Finding>) {
     for api in APIS {
@@ -445,6 +714,9 @@ fn scan_apis(content: &str, protect: &Protect, findings: &mut Vec<Finding>) {
             if *api == "rmSync" && content[..pos].ends_with("fs.") {
                 continue;
             }
+            if *api == ".promises.rm" && content[..pos].ends_with("fs") {
+                continue;
+            }
             let after = &content[pos + api.len()..];
             let Some(open) = after.find('(') else {
                 continue;
@@ -454,11 +726,13 @@ fn scan_apis(content: &str, protect: &Protect, findings: &mut Vec<Finding>) {
             }
             let arg_start = pos + api.len() + open + 1;
             let arg = extract_arg(&content[arg_start..]);
-            // Node's fs.rm/rmSync only recurse with {recursive: true};
-            // without it they remove a single file. The other APIs are
-            // recursive by definition.
-            if (*api == "fs.rm" || *api == "fs.rmSync" || *api == "rmSync")
-                && !arg.replace(' ', "").contains("recursive:true")
+            // Node's fs.rm/rmSync/fs.promises.rm only recurse with
+            // {recursive: true}; without it they remove a single file.
+            // The other APIs are recursive by definition.
+            if matches!(
+                *api,
+                "fs.rm" | "fs.rmSync" | "fs.promises.rm" | ".promises.rm" | "rmSync"
+            ) && !has_recursive_true(&arg)
             {
                 continue;
             }
@@ -538,6 +812,19 @@ mod tests {
             "find $HOME -delete",
             "find / -delete",
             "find ~ -name foo -delete",
+            // Options before roots, and no root at all (defaults to `.`).
+            "find -delete",
+            "find -L \"$HOME\" -delete",
+            "find -H -P / -delete",
+            "find -O2 $HOME -delete",
+            "find -name '*.tmp' -delete",
+            // -exec recursive delete classified by root, not `{}`.
+            "find / -exec rm -rf {} +",
+            "find $HOME -exec rm -rf {} \\;",
+            "find / -execdir rm -rf {} +",
+            "find ~ -exec sudo rm -rf {} +",
+            "find / -exec rm {} +",
+            "find /tmp -exec rm -rf /home/user {} +",
             "os.system(\"rm -rf $HOME\")",
             "subprocess.run([\"rm\",\"-rf\",\"~\"])",
         ] {
@@ -567,6 +854,8 @@ mod tests {
             "shutil.rmtree(\"~\")",
             "shutil.rmtree(os.path.expanduser(\"~\"))",
             "fs.rmSync(\"$HOME\", {recursive:true})",
+            "await fs.promises.rm(\"$HOME\", { recursive: true })",
+            "await require('fs').promises.rm('~', {recursive:true})",
             "remove_dir_all(\"/\")",
         ] {
             assert_eq!(code(cmd), 2, "{cmd}");
@@ -579,6 +868,10 @@ mod tests {
             "rm -rf /tmp/foo",
             "rm -rf ./build",
             "find /tmp -mtime +1 -delete",
+            "find -L /tmp -delete",
+            "find /tmp -exec rm -rf {} +",
+            "find /tmp -exec chmod -R 777 {} +",
+            "await fs.promises.rm(\"/tmp/build\", {recursive: true})",
             "shutil.rmtree(\"/tmp/build\")",
             "mkfs.ext4 /dev/sda1",
             "dd if=img of=/dev/sda bs=1M",
@@ -597,7 +890,10 @@ mod tests {
             "git status",
             "python3 -c \"print(\\\"hi\\\")\"",
             "find $HOME -name \"*.py\"",
+            "find . -name -delete",
+            "find /tmp -exec echo {} +",
             "fs.rmSync(\"/tmp/lock\")",
+            "await fs.promises.rm(\"/tmp/lock\")",
         ] {
             assert_eq!(code(cmd), 0, "{cmd}");
         }

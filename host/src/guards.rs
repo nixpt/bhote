@@ -43,7 +43,14 @@ pub struct Finding {
 
 impl Finding {
     pub fn new(level: Level, content: &str, byte_offset: usize, kind: &str, reason: &str) -> Self {
-        let upto = &content[..byte_offset.min(content.len())];
+        // Never slice inside a multibyte char: a caller-computed offset
+        // that splits UTF-8 must degrade to the previous boundary, not
+        // panic the scanner on hostile content.
+        let mut end = byte_offset.min(content.len());
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        let upto = &content[..end];
         Finding {
             level,
             offset: upto.chars().count(),

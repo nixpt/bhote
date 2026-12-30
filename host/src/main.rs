@@ -867,6 +867,43 @@ fn emit_scan(
     }
 }
 
+/// Regular files under `root` for `scan-injection --dir`, sorted.
+/// Uses `DirEntry::file_type()` (which does not follow symlinks) and
+/// skips symlinks entirely: a symlinked directory cycle
+/// (`loop -> ..`) previously made the walk recurse forever, and a
+/// symlinked file could pull content from outside the scanned tree.
+/// The root itself may be a symlink — the caller named it explicitly.
+fn collect_scan_dir_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let mut entries: Vec<fs::DirEntry> = fs::read_dir(&d)
+            .with_context(|| format!("read directory {}", d.display()))?
+            .collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("stat {}", entry.path().display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                    stack.push(path);
+                }
+            } else if ft.is_file() {
+                files.push(path);
+            }
+            // Sockets/FIFOs/devices are not scannable text; skip them
+            // rather than blocking on a FIFO read.
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 fn cmd_scan_injection(
     input: Option<String>,
     command: Option<String>,
@@ -876,23 +913,11 @@ fn cmd_scan_injection(
 ) -> Result<ExitCode> {
     if let Some(root) = dir {
         let mut all: Vec<(String, Vec<guards::Finding>)> = Vec::new();
-        let mut stack = vec![root.clone()];
-        while let Some(d) = stack.pop() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&d)
-                .with_context(|| format!("read directory {}", d.display()))?
-                .map(|e| e.map(|e| e.path()))
-                .collect::<std::io::Result<_>>()?;
-            entries.sort();
-            for path in entries {
-                if path.is_dir() {
-                    if path.file_name().and_then(|n| n.to_str()) != Some(".git") {
-                        stack.push(path);
-                    }
-                } else if let Some(text) = guards::read_text_file(&path)? {
-                    let source = path.display().to_string();
-                    let findings = injection::scan(&text, guards::looks_like_manifest(&source));
-                    all.push((source, findings));
-                }
+        for path in collect_scan_dir_files(&root)? {
+            if let Some(text) = guards::read_text_file(&path)? {
+                let source = path.display().to_string();
+                let findings = injection::scan(&text, guards::looks_like_manifest(&source));
+                all.push((source, findings));
             }
         }
         all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1211,6 +1236,24 @@ mod tests {
         quarantine::restore_entry(&rec.id, &vault).unwrap();
         assert!(victim.exists());
         assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_dir_collect_skips_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("bhote-scandir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.md"), "hello\n").unwrap();
+        fs::write(root.join("sub/b.md"), "world\n").unwrap();
+        // Directory cycle and a file symlink: neither is followed.
+        symlink(&root, root.join("loop")).unwrap();
+        symlink(root.join("a.md"), root.join("link.md")).unwrap();
+        symlink("..", root.join("sub/up")).unwrap();
+        let files = collect_scan_dir_files(&root).unwrap();
+        assert_eq!(files, vec![root.join("a.md"), root.join("sub/b.md")]);
         let _ = fs::remove_dir_all(&base);
     }
 }

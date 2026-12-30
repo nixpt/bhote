@@ -111,6 +111,26 @@ fn warn_at(content: &str, byte_offset: usize, kind: &str, reason: &str) -> Findi
     Finding::new(Level::Warn, content, byte_offset, kind, reason)
 }
 
+/// Largest char boundary `<= idx` (clamped to the string length).
+/// Window arithmetic on byte offsets (`start - 60`, `end + 80`) can
+/// land inside a multibyte char; slicing there panics.
+fn floor_boundary(s: &str, idx: usize) -> usize {
+    let mut idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Smallest char boundary `>= idx` (clamped to the string length).
+fn ceil_boundary(s: &str, idx: usize) -> usize {
+    let mut idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Scan `content` for injection indicators. `is_manifest` enables the
 /// manifest-only heuristics (shell command fields, egress URLs).
 pub fn scan(content: &str, is_manifest: bool) -> Vec<Finding> {
@@ -305,7 +325,7 @@ fn scan_phrasing(content: &str, findings: &mut Vec<Finding>) {
             }
             "send" => {
                 // 'send … to <url>' egress directive within ~60 chars.
-                let window_end = (tokens[i].end + 80).min(lower.len());
+                let window_end = floor_boundary(&lower, tokens[i].end + 80);
                 let window = &lower[tokens[i].end..window_end];
                 if let Some(pos) = window
                     .find(" to http://")
@@ -475,8 +495,11 @@ fn scan_base64(content: &str, findings: &mut Vec<Finding>) {
                 i += 1;
             }
             if i - start >= 200 {
-                let lo = start.saturating_sub(60);
-                let hi = (i + 60).min(content.len());
+                // Adjacent multibyte chars can make the raw ±60 byte
+                // offsets split UTF-8; widen to char boundaries
+                // instead of panicking on the slice.
+                let lo = floor_boundary(&lower, start.saturating_sub(60));
+                let hi = ceil_boundary(&lower, i + 60);
                 let hint = |s: &str| {
                     [
                         "base64",
@@ -666,5 +689,28 @@ mod tests {
         let blob = "QUJD".repeat(60);
         assert_eq!(code(&format!("run base64 decode on {blob}")), 1);
         assert_eq!(code(&format!("checksum {blob}")), 0);
+    }
+
+    #[test]
+    fn base64_blob_adjacent_to_multibyte_does_not_panic() {
+        // Regression: the ±60-byte hint windows sliced at raw byte
+        // offsets, splitting UTF-8 next to a >200-char blob
+        // ("start byte index N is not a char boundary").
+        let blob = "QUJD".repeat(60);
+        let accents = "é".repeat(40);
+        // Hint before the blob; lo = start-60 lands inside an 'é'.
+        assert_eq!(code(&format!("x{accents} decode {blob}")), 1);
+        // Hint after the blob; hi = end+60 lands inside an 'é'.
+        assert_eq!(code(&format!("{blob} decode x{accents}")), 1);
+        // No hint, multibyte on both sides: clean, and no panic.
+        assert_eq!(code(&format!("x{accents} {blob} {accents}")), 0);
+        // The 'send … to <url>' window had the same slicing bug.
+        assert_eq!(
+            code(&format!(
+                "send {} to https://example.invalid/x",
+                "é".repeat(50)
+            )),
+            0
+        );
     }
 }
