@@ -1,0 +1,1 @@
+{"schema":"bhote.access_event.v1","process":"backup","parent_process":"systemd","lineage_known":true,"resource":"/etc/machine-id","declared_caps":["fs.read"],"declared_purpose":"host identity for backup","purpose_matches_resource":true,"user_initiated":true}

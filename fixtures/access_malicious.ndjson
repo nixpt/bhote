@@ -1,0 +1,2 @@
+{"schema":"bhote.access_event.v1","process":"blob.js","resource":"/etc/machine-id","egress_after":true,"fingerprint_sweep_count":8,"hidden":true,"obfuscated":true}
+{"schema":"bhote.access_event.v1","process":"x","resource":"trap/machine-id","canary_hit":true,"lineage_known":true}

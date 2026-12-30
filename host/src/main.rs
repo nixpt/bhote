@@ -10,6 +10,7 @@ mod exceptions;
 mod inspect;
 mod egress;
 mod heartbeat;
+mod classify;
 mod quarantine;
 mod report;
 mod session;
@@ -271,6 +272,14 @@ enum Cmd {
         #[arg(long)] out: Option<PathBuf>,
         #[arg(long)] check_stale: Option<PathBuf>,
         #[arg(long, default_value_t = 300)] max_age: u64,
+    },
+    /// Classify access events (NDJSON in) genuine/suspicious/malicious.
+    Classify {
+        /// Input NDJSON file (default stdin).
+        #[arg(long)] input: Option<PathBuf>,
+        /// Exit 1 at/above: malicious|suspicious|never.
+        #[arg(long, default_value = "malicious", value_parser = ["malicious", "suspicious", "never"])]
+        fail_on: String,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -1633,6 +1642,7 @@ fn main() -> ExitCode {
         Cmd::Heartbeat { watch, interval, count, trap_dir, scan_dir, out, check_stale, max_age } => {
             heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
         }
+        Cmd::Classify { input, fail_on } => classify::cmd_classify(input, fail_on),
         Cmd::Report {
             input,
             format,
