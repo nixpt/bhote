@@ -73,6 +73,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `report` | text/csv/html/svg/SARIF 2.1.0 reports, signed exceptions |
 | `exceptions keygen\|sign\|verify` | Signed, expiring finding exceptions |
 | `scan-injection` | Agent-content injection scanner |
+| `scan-anti-audit` | Wave 9: embedded anti-audit refusal-bait scanner (binaries/source) + redacted copy for safe model audit (docs/ANTI-AUDIT.md) |
 | `scan-destructive` | Destructive command/code scanner |
 | `safe-exec` | Scan then exec with a default-deny (scrubbed) environment; exit 99 when blocked |
 | `snapshot-baseline` | Age out stale ungoverned snapper snapshots |
@@ -101,6 +102,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
 - [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md) — Wave 7 web fingerprint guards: browser-probe sources, beacon URLs, CNAME cloaking
 - [docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md) — Wave 8 runtime correlation: per-PID sweep accumulation, egress/input/cloaked escalation, eBPF bridge
+- [docs/ANTI-AUDIT.md](docs/ANTI-AUDIT.md) — Wave 9 anti-audit refusal bait: embedded model-addressed strings, context classification, redacted-copy audit
 - [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow
 - [SECURITY.md](SECURITY.md) — vulnerability reporting, security invariants, and boundaries
