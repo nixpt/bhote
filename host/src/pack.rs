@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -191,24 +191,68 @@ pub fn emit(
         .append(true)
         .open(&cfg.bus)
         .with_context(|| format!("open pack bus {}", cfg.bus.display()))?;
-    writeln!(file, "{}", serde_json::to_string(&event)?)?;
+    // One write of the whole serialized line: concurrent dogs appending
+    // to the shared bus cannot interleave partial lines (O_APPEND makes
+    // the single write land atomically at the end of file).
+    let mut line = serde_json::to_string(&event)?;
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
     Ok(event)
 }
 
+/// Bus read caps: the bus is append-only and long-lived, so reading it
+/// must be streaming and bounded, never whole-file into memory.
+pub const MAX_BUS_EVENTS: usize = 100_000;
+pub const MAX_BUS_LINE_BYTES: usize = 64 * 1024;
+
 pub fn read_bus(path: &Path) -> Result<Vec<PackEvent>> {
+    read_bus_capped(path, MAX_BUS_EVENTS, MAX_BUS_LINE_BYTES)
+}
+
+pub fn read_bus_capped(
+    path: &Path,
+    max_events: usize,
+    max_line_bytes: usize,
+) -> Result<Vec<PackEvent>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(path)?;
+    let file = fs::File::open(path).with_context(|| format!("open pack bus {}", path.display()))?;
+    let mut reader = BufReader::new(file);
     let mut events = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    let mut line_no = 0usize;
+    loop {
+        // Bounded per line while reading: at most max_line_bytes + 1
+        // bytes are allocated before an over-long line is refused.
+        let mut buf = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((max_line_bytes + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if n > max_line_bytes {
+            bail!(
+                "pack bus line {line_no} exceeds {max_line_bytes} bytes; refusing to read bus {}",
+                path.display()
+            );
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
-        let event: PackEvent = serde_json::from_str(line)
-            .with_context(|| format!("pack bus line {} is not a pack event", i + 1))?;
+        if events.len() >= max_events {
+            bail!(
+                "pack bus {} exceeds {max_events} events; rotate/truncate the bus",
+                path.display()
+            );
+        }
+        let event: PackEvent = serde_json::from_str(&line)
+            .with_context(|| format!("pack bus line {line_no} is not a pack event"))?;
         if event.schema != EVENT_SCHEMA {
-            bail!("pack bus line {} has schema {:?}", i + 1, event.schema);
+            bail!("pack bus line {line_no} has schema {:?}", event.schema);
         }
         events.push(event);
     }
@@ -328,7 +372,13 @@ mod tests {
 
         // Second dog agreeing raises the pack alarm.
         let mut events = events;
-        events.push(ev("bravo", "canary_trap_triggered", "critical", "blob.bin", 1002));
+        events.push(ev(
+            "bravo",
+            "canary_trap_triggered",
+            "critical",
+            "blob.bin",
+            1002,
+        ));
         let v = check(&c, &events, 1100);
         assert_eq!(v.alarms["blob.bin"], vec!["alpha", "bravo"]);
         assert!(!v.ok);
@@ -377,6 +427,34 @@ mod tests {
         let events = read_bus(&c.bus).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].role, "trap");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bus_read_is_capped_and_streaming() {
+        let dir = std::env::temp_dir().join(format!("bhote-pack-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut c = cfg();
+        c.bus = dir.join("bus.ndjson");
+        for i in 0..3 {
+            emit(&c, "alpha", "heartbeat", "info", "", 1000 + i).unwrap();
+        }
+        assert_eq!(
+            read_bus_capped(&c.bus, 3, MAX_BUS_LINE_BYTES)
+                .unwrap()
+                .len(),
+            3
+        );
+        // Event cap: fail loud (rotate the bus), never silently truncate.
+        let err = read_bus_capped(&c.bus, 2, MAX_BUS_LINE_BYTES).unwrap_err();
+        assert!(err.to_string().contains("rotate"), "{err}");
+        // Line cap.
+        let err = read_bus_capped(&c.bus, 10, 16).unwrap_err();
+        assert!(err.to_string().contains("exceeds 16 bytes"), "{err}");
+        // Each emit is exactly one complete NDJSON line.
+        let raw = fs::read_to_string(&c.bus).unwrap();
+        assert_eq!(raw.lines().count(), 3);
+        assert!(raw.ends_with('\n'));
         let _ = fs::remove_dir_all(&dir);
     }
 }

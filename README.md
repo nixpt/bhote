@@ -182,4 +182,9 @@ bhote pack --config pack.json emit --dog bravo --kind canary_trap_triggered \
   --severity critical --subject /srv/app/blob.bin
 bhote pack --config pack.json check   # exit 1 on quorum alarm or stale peer
 bhote pack --config pack.json status  # roster verdict as JSON
+bhote pack --config pack.json --bus /var/lib/bhote/pack-bus.ndjson --watch
+# daemon shape (bhote-pack.service): verdict NDJSON every --interval secs
+# (default 30; --count N bounds it). --bus overrides the config bus path.
+# Bus reads stream line-by-line with caps (100k events, 64 KiB/line);
+# past the cap the read fails loud telling you to rotate the bus.
 ```
