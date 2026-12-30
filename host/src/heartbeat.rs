@@ -30,10 +30,16 @@ fn trap_status(dir: &Path) -> Value {
     if !dir.is_dir() {
         return json!({"status":"missing","dir":dir.display().to_string()});
     }
-    let manifest = dir.join("manifest.json");
+    // PR6 canary traps write `.bhote-trap-manifest.json`; accept the
+    // plain name too so either producer reads as armed.
+    let manifest = [".bhote-trap-manifest.json", "manifest.json"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file());
     let entries = fs::read_dir(dir).map(|r| r.count()).unwrap_or(0);
     json!({
-        "status": if manifest.exists() {"armed"} else {"present_no_manifest"},
+        "status": if manifest.is_some() {"armed"} else {"present_no_manifest"},
+        "manifest": manifest.as_ref().map(|path| path.display().to_string()),
         "dir": dir.display().to_string(),
         "entries": entries,
     })
@@ -45,21 +51,29 @@ fn scan_summary(dir: &Path) -> Value {
     }
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let mut symlinks = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         if let Ok(rd) = fs::read_dir(&d) {
             for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if let Ok(m) = e.metadata() {
-                    files += 1;
-                    bytes += m.len();
+                // DirEntry::file_type does not follow symlinks: a symlinked
+                // directory is counted, never descended into, so a symlink
+                // loop under --scan-dir cannot spin heartbeat forever.
+                match e.file_type() {
+                    Ok(ft) if ft.is_dir() => stack.push(e.path()),
+                    Ok(ft) if ft.is_symlink() => symlinks += 1,
+                    Ok(ft) if ft.is_file() => {
+                        files += 1;
+                        if let Ok(m) = e.metadata() {
+                            bytes += m.len();
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    json!({"status":"ok","dir":dir.display().to_string(),"files":files,"bytes":bytes})
+    json!({"status":"ok","dir":dir.display().to_string(),"files":files,"bytes":bytes,"symlinks":symlinks})
 }
 
 pub fn beat(opts: &Opts, seq: u64) -> Value {
@@ -165,8 +179,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("hb.ndjson");
         fs::write(&f, "{\"kind\":\"heartbeat\",\"ts_unix\":1000}\n").unwrap();
-        assert!(check_stale(&f, 60, 2000).unwrap()["stale"].as_bool().unwrap());
-        assert!(!check_stale(&f, 60, 1030).unwrap()["stale"].as_bool().unwrap());
+        assert!(
+            check_stale(&f, 60, 2000).unwrap()["stale"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            !check_stale(&f, 60, 1030).unwrap()["stale"]
+                .as_bool()
+                .unwrap()
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -178,6 +200,43 @@ mod tests {
         let v = scan_summary(&dir);
         assert_eq!(v["files"], 1);
         assert_eq!(v["bytes"], 5);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn trap_status_recognizes_both_manifest_names() {
+        let dir = std::env::temp_dir().join(format!("bhote-hb-trap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(trap_status(&dir)["status"], "present_no_manifest");
+        // PR6 canary-trap manifest name.
+        fs::write(dir.join(".bhote-trap-manifest.json"), "{}").unwrap();
+        let v = trap_status(&dir);
+        assert_eq!(v["status"], "armed");
+        assert!(
+            v["manifest"]
+                .as_str()
+                .unwrap()
+                .ends_with(".bhote-trap-manifest.json")
+        );
+        fs::remove_file(dir.join(".bhote-trap-manifest.json")).unwrap();
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        assert_eq!(trap_status(&dir)["status"], "armed");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scan_does_not_follow_symlink_loop() {
+        let dir = std::env::temp_dir().join(format!("bhote-hb-loop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("sub/loop")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("link.txt")).unwrap();
+        let v = scan_summary(&dir);
+        assert_eq!(v["files"], 1);
+        assert_eq!(v["bytes"], 5);
+        assert_eq!(v["symlinks"], 2);
         fs::remove_dir_all(&dir).ok();
     }
 }
