@@ -217,7 +217,7 @@ fn scan_entry(entry: &Entry, findings: &mut Vec<Finding>) {
                 hit.source.label,
                 hit.needle,
                 if hit.source.stable_id {
-                    " — stable hardware ID"
+                    " — stable identifier"
                 } else {
                     ""
                 }

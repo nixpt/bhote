@@ -8,7 +8,7 @@ per-indicator-type required fields, and forbidden secret-like fields.
 Cryptographic signature/id verification belongs to the host (ed25519
 bridge), as documented in docs/REGISTRY.md. One check is stricter
 than the schema: source/source_class consistency (the schema enum
-cannot express the pairing without 42 branches).
+cannot express the pairing without 60 branches).
 
 Usage: validate-registry.py [FILE|DIR ...]
   A directory is expanded recursively to its *.json entries (a file
@@ -27,8 +27,9 @@ INDICATOR_REQUIRED = {"file_hash": "sha256", "canary_hit": "decoy_kind",
                       "egress_attempt": "host", "finding_kind": "kind"}
 # fingerprint_api requires `source` (canonical kind, below) or legacy
 # `api` (path/API/env identifier). Source kinds mirror the Wave 1
-# fingerprint-source table ids (docs/COVERAGE.md); the test pins this
-# dict to the `source` enum in registry/schema.json.
+# Linux + Wave 7 web fingerprint-source table ids (docs/COVERAGE.md,
+# docs/WEB-FINGERPRINT.md); the test pins this dict to the `source`
+# enum in registry/schema.json.
 FINGERPRINT_SOURCES = {
     # stable_id: stable hardware identifiers
     "machine_id": "stable_id", "dmi": "stable_id", "tpm": "stable_id",
@@ -54,6 +55,21 @@ FINGERPRINT_SOURCES = {
     "localtime": "category", "session_env": "category",
     "locale_env": "category", "proxy_env": "category",
     "gpu_driver": "category", "wsl_probe": "category",
+    # Wave 7 web sources (docs/WEB-FINGERPRINT.md): stable_id is
+    # stable-ish rendering identity, posture_probe is probing /
+    # enumeration / beacon construction, category is low-entropy.
+    "web_canvas": "stable_id", "web_webgl": "stable_id",
+    "web_audio": "stable_id", "web_fonts": "stable_id",
+    "web_automation": "posture_probe",
+    "web_private_browsing": "posture_probe",
+    "web_adblock": "posture_probe", "web_client_hints": "posture_probe",
+    "web_webrtc": "posture_probe", "web_speech_voices": "posture_probe",
+    "web_media_devices": "posture_probe", "web_beacon": "posture_probe",
+    "web_device_check": "posture_probe",
+    "web_pre_login_telemetry": "posture_probe",
+    "web_screen": "category", "web_battery": "category",
+    "web_timezone_language": "category",
+    "web_input_capability": "category",
 }
 SOURCE_CLASSES = ("stable_id", "posture_probe", "category")
 # api is an identifier (path, env name, API symbol), never free text:

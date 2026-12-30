@@ -84,13 +84,15 @@ fn entropy_x100(b) {
     return math.round(h * 100.0);
 }
 
-// Linux fingerprint-source pattern pack: general identity sources any
-// program can read. One source alone is usually innocent; the sweep
-// (many distinct sources in one bundle) is the signal, so scan_root
-// reports fingerprint_sweep_count + fingerprint_sources alongside the
+// Fingerprint-source pattern pack: general identity sources any
+// program can read on Linux or probe from web content. One source
+// alone is usually innocent; the sweep (many distinct sources in one
+// bundle) is the signal, so scan_root reports
+// fingerprint_sweep_count + fingerprint_sources alongside the
 // per-source findings. Mirrors host/src/fingerprint.rs (parity-tested
-// there); keep both tables in step. Weights: stable hardware IDs
-// above category fields (distro, locale, ...).
+// there); keep both tables in step. Weights: stable identifiers
+// (hardware IDs, canvas/WebGL/audio/font rendering) above probing
+// signals above category fields (distro, locale, screen metrics).
 fn fingerprint_sources_table() {
     let t = [];
     t.push({"id": "machine_id", "severity": "high", "weight": 25, "needles": ["/etc/machine-id", "dbus/machine-id"]});
@@ -135,6 +137,24 @@ fn fingerprint_sources_table() {
     t.push({"id": "proxy_env", "severity": "low", "weight": 5, "needles": ["https_proxy", "http_proxy", "all_proxy"]});
     t.push({"id": "gpu_driver", "severity": "low", "weight": 5, "needles": ["module/nvidia/version"]});
     t.push({"id": "wsl_probe", "severity": "low", "weight": 5, "needles": ["binfmt_misc/wsl", "wslinterop"]});
+    t.push({"id": "web_canvas", "severity": "medium", "weight": 15, "needles": ["todataurl", "converttoblob"]});
+    t.push({"id": "web_webgl", "severity": "medium", "weight": 15, "needles": ["unmasked_renderer", "unmasked_vendor", "webgl_debug_renderer_info", "experimental-webgl", "webglrenderingcontext", "getparameter("]});
+    t.push({"id": "web_audio", "severity": "medium", "weight": 15, "needles": ["offlineaudiocontext", "createanalyser", "analysernode", "dynamicscompressor"]});
+    t.push({"id": "web_fonts", "severity": "medium", "weight": 15, "needles": ["querylocalfonts", "document.fonts.check", "document.fonts"]});
+    t.push({"id": "web_automation", "severity": "medium", "weight": 10, "needles": ["navigator.webdriver", "__webdriver", "domautomation", "navigator.plugins", "navigator.mimetypes", "hardwareconcurrency", "devicememory", "headless"]});
+    t.push({"id": "web_private_browsing", "severity": "medium", "weight": 10, "needles": ["requestfilesystem", "privatebrowsing", "incognito"]});
+    t.push({"id": "web_adblock", "severity": "medium", "weight": 10, "needles": ["adblockdetector", "adblock", "canrunads"]});
+    t.push({"id": "web_client_hints", "severity": "medium", "weight": 10, "needles": ["gethighentropyvalues", "navigator.useragentdata", "useragentdata", "sec-ch-ua"]});
+    t.push({"id": "web_webrtc", "severity": "medium", "weight": 10, "needles": ["rtcpeerconnection", "icecandidate", "srflx"]});
+    t.push({"id": "web_speech_voices", "severity": "medium", "weight": 10, "needles": ["speechsynthesis.getvoices", "getvoices("]});
+    t.push({"id": "web_media_devices", "severity": "medium", "weight": 10, "needles": ["enumeratedevices", "navigator.mediadevices"]});
+    t.push({"id": "web_beacon", "severity": "medium", "weight": 10, "needles": ["navigator.sendbeacon", "sendbeacon(", "trackingpixel", "tracking-pixel", "pixel.gif", "1x1.gif", "1x1.png", "keepalive:true", "keepalive: true"]});
+    t.push({"id": "web_device_check", "severity": "medium", "weight": 10, "needles": ["device_fingerprint", "browser_fingerprint", "device_check", "device-check", "fingerprint_id", "visitor_id", "visitorid", "/fingerprint?", "/fingerprint/"]});
+    t.push({"id": "web_pre_login_telemetry", "severity": "medium", "weight": 10, "needles": ["unauthenticated_telemetry", "anonymous_telemetry", "pre_login", "prelogin", "pre_session", "presession", "before_login", "pre-auth", "preauth"]});
+    t.push({"id": "web_screen", "severity": "low", "weight": 5, "needles": ["screen.availwidth", "screen.availheight", "screen.colordepth", "screen.pixeldepth", "devicepixelratio"]});
+    t.push({"id": "web_battery", "severity": "low", "weight": 5, "needles": ["navigator.getbattery", "getbattery("]});
+    t.push({"id": "web_timezone_language", "severity": "low", "weight": 5, "needles": ["navigator.languages", "navigator.language", "gettimezoneoffset"]});
+    t.push({"id": "web_input_capability", "severity": "low", "weight": 5, "needles": ["maxtouchpoints", "any-pointer", "pointer: coarse"]});
     return t;
 }
 

@@ -141,9 +141,27 @@
               "locale_env",
               "proxy_env",
               "gpu_driver",
-              "wsl_probe"
+              "wsl_probe",
+              "web_canvas",
+              "web_webgl",
+              "web_audio",
+              "web_fonts",
+              "web_automation",
+              "web_private_browsing",
+              "web_adblock",
+              "web_client_hints",
+              "web_webrtc",
+              "web_speech_voices",
+              "web_media_devices",
+              "web_beacon",
+              "web_device_check",
+              "web_pre_login_telemetry",
+              "web_screen",
+              "web_battery",
+              "web_timezone_language",
+              "web_input_capability"
             ],
-            "description": "Canonical fingerprint source kind (Wave 1 table ids); see docs/COVERAGE.md"
+            "description": "Canonical fingerprint source kind (Wave 1 Linux + Wave 7 web table ids); see docs/COVERAGE.md and docs/WEB-FINGERPRINT.md"
           },
           "source_class": {
             "enum": [

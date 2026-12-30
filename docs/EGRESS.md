@@ -46,6 +46,16 @@ subdomain matching a wildcard entry cannot tunnel to internal services.
 The CONNECT request head is capped at 16 KiB, enforced while reading
 (`431` past the cap), so one long header line cannot grow memory.
 
+Opt-in CNAME-cloaking guard (Wave 7): `--cloaking-check` resolves
+each allowlisted host's CNAME chain and logs `cloaking_suspected`
+NDJSON when a first-party-looking subdomain chains to a different
+registrable domain (a third party wearing a first-party name);
+`--deny-cloaked` also refuses it (`403`). Lookup failures are
+fail-soft (logged, connection proceeds). CDN delegation has the
+same DNS shape, so deny is opt-in only — see
+[WEB-FINGERPRINT.md](WEB-FINGERPRINT.md) for limits and
+`--dns-resolver`.
+
 ## What does not work yet (fail closed)
 
 `bhote run` **refuses to launch** a `proxy_allowlist` profile. The missing
