@@ -76,6 +76,27 @@ pub fn render_text(val: &Value) -> String {
             str_field(f, "evidence")
         ));
     }
+    let suppressed = val
+        .get("suppressed")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !suppressed.is_empty() {
+        out.push_str(&format!(
+            "Suppressed by signed exceptions ({}):\n",
+            suppressed.len()
+        ));
+        for f in suppressed {
+            out.push_str(&format!(
+                "  [SUPPRESSED] {}  {}  — {} (exception {}, expires {})\n",
+                str_field(f, "kind"),
+                str_field(f, "path"),
+                str_field(f, "evidence"),
+                str_field(f, "exception_id"),
+                str_field(f, "exception_expires_at")
+            ));
+        }
+    }
     out
 }
 

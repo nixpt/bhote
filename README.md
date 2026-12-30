@@ -46,6 +46,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Preflight diagnostics:** `bhote doctor [--json] [--strict] [--systemd-dir <dir>]` probes Landlock ABI, seccomp support, user namespaces, cgroup v2 controllers, and audits installed `bhote*.service`/`.timer` units (missing `ExecStart`, non-executable targets, shell-wrapped commands). Fails on missing Landlock/seccomp (or disabled userns for non-root), warns on optional cgroup/userns gaps, and with `--strict` also exits 1 on warnings.
 - **Hash-chained session ledger:** `bhote session run` records a `start` entry before spawning the sandboxed child and an `exit` entry after it (command, resolved executable SHA-256, profile target/SHA-256, cwd, uid, runner pid, timestamps, duration, exit code/signal/timeout/error). Entries are single-write NDJSON lines with `seq`, `prev_hash`, and a canonical SHA-256 `hash` over the entry; `bhote session verify [--expect-head <hash>]` detects edits, reordering, insertions, missing exits, and (when the head is pinned externally) truncation. Writes use `0600` ledger files and a short-lived lock file; the chain is tamper-evident, not tamper-proof, so publish the head hash separately if truncation matters.
 - **Archive scanner:** `bhote archive <file> [--json] [--strict]` inspects tar, tar.gz, and zip files without extracting: flags `..`/absolute/Windows-drive paths, symlink/hardlink escapes, special files, setuid/setgid bits, embedded ELF/scripts/nested archives, duplicate entries, unknown/unsupported entries, and decompression bombs (entry/total size, ratio, entry-count caps via `--max-entries`, `--max-uncompressed-mb`, `--max-entry-mb`, `--max-ratio`). Output uses the same `{ ok, findings }` JSON shape as reports, so it pipes directly into `bhote report`.
+- **Signed, expiring exceptions:** `bhote report --exceptions <file> --exceptions-key <ed25519-pubkey>` suppresses only findings matched by an Ed25519-signed `bhote.signed_exceptions.v1` manifest (per-rule kind, path glob, optional host scope, required expiry and reason). Expired/out-of-scope rules are ignored; invalid rules or a bad/tampered signature fail closed; `suppressed` findings and key metadata remain in the report and `ok`/`--strict` are recomputed from the remaining high/critical findings.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -197,6 +198,38 @@ evidence names the rule and matched pattern offsets. Fail-closed: a rule
 compile error aborts the scan (no partial ruleset), missing paths are
 errors, and unreadable files / scan timeouts surface as `high`
 `yara_scan_error` findings rather than silent skips.
+# 7. Issue signed, expiring exceptions and apply them to a report
+./host/target/release/bhote exceptions keygen --out-dir ./keys --name ci
+cat > /tmp/exceptions-unsigned.json <<'JSON'
+{
+  "schema": "bhote.signed_exceptions.v1",
+  "issuer": "security-team",
+  "issued_at": "2026-01-01T00:00:00Z",
+  "exceptions": [
+    {
+      "id": "EX-001",
+      "kind": "elf_binary",
+      "path": "vendor/**",
+      "reason": "reviewed vendor release 1.2.3",
+      "expires_at": "2026-12-31",
+      "host": "ci-runner-*"
+    }
+  ]
+}
+JSON
+./host/target/release/bhote exceptions sign --input /tmp/exceptions-unsigned.json \
+  --key-file ./keys/ci.key --key-id ci-2026 --out /tmp/exceptions.json
+./host/target/release/bhote exceptions verify --file /tmp/exceptions.json \
+  --public-key ./keys/ci.pub --json
+./host/target/release/bhote report --input /tmp/scan.json \
+  --exceptions /tmp/exceptions.json --exceptions-key ./keys/ci.pub --format text --strict
+```
+
+Signed exception notes:
+- `--exceptions-key` accepts 64 hex chars or a key file (raw 32 bytes / hex); trust is supplied out-of-band, never read from the manifest itself.
+- `expires_at` is UTC (`YYYY-MM-DDTHH:MM:SSZ` or date-only `YYYY-MM-DD`, which expires at the start of the next UTC day); expired rules are ignored.
+- `path` uses `*` (single segment), `**` (any depth), and `?`; `kind="*"` matches any finding kind; optional `host` is a hostname glob (omitted = any host).
+- Signing rejects malformed rules; `verify` reports `active`/`expired`/`scope_mismatch`/`invalid`, exits `1` on bad signatures or invalid rules, and `report` refuses tampered/invalid manifests.
 
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
