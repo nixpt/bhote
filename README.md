@@ -85,6 +85,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/INSTALL-GATE.md](docs/INSTALL-GATE.md) — `bhote gate`
 - [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md) — systemd privilege split
 - [docs/REGISTRY.md](docs/REGISTRY.md) — behavior registry design
+- [docs/COVERAGE.md](docs/COVERAGE.md) — fingerprint-source coverage audit (shipped vs pending)
 
 ## Architecture & Integration Seams
 

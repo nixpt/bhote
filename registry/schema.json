@@ -94,7 +94,63 @@
           },
           "api": {
             "type": "string",
-            "maxLength": 128
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_./][A-Za-z0-9_./*+:-]*$",
+            "description": "Path/API/env identifier only (no spaces, no free-text attribution). Legacy alternative to source."
+          },
+          "source": {
+            "enum": [
+              "machine_id",
+              "dmi",
+              "tpm",
+              "gpu_uuid",
+              "display_edid",
+              "mac_address",
+              "battery",
+              "luks_uuid",
+              "boot_id",
+              "efivars",
+              "acpi_tables",
+              "block_device",
+              "pci_devices",
+              "bluetooth",
+              "keyring",
+              "anti_debug",
+              "proc_maps",
+              "input_activity",
+              "container_probe",
+              "cgroup_probe",
+              "hypervisor_probe",
+              "net_tcp",
+              "net_arp",
+              "hosts_file",
+              "ssh_env",
+              "devtools_probe",
+              "kernel_lockdown",
+              "kernel_taint",
+              "username",
+              "os_release",
+              "kernel_release",
+              "uptime",
+              "cpuinfo",
+              "meminfo",
+              "hostname",
+              "resolv_conf",
+              "localtime",
+              "session_env",
+              "locale_env",
+              "proxy_env",
+              "gpu_driver",
+              "wsl_probe"
+            ],
+            "description": "Canonical fingerprint source kind (Wave 1 table ids); see docs/COVERAGE.md"
+          },
+          "source_class": {
+            "enum": [
+              "stable_id",
+              "posture_probe",
+              "category"
+            ]
           },
           "kind": {
             "type": "string",
@@ -161,8 +217,17 @@
               }
             },
             "then": {
-              "required": [
-                "api"
+              "anyOf": [
+                {
+                  "required": [
+                    "source"
+                  ]
+                },
+                {
+                  "required": [
+                    "api"
+                  ]
+                }
               ]
             }
           },
@@ -178,6 +243,38 @@
               "required": [
                 "kind"
               ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "type": {
+                  "not": {
+                    "const": "fingerprint_api"
+                  }
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "source"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "source_class"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "api"
+                    ]
+                  }
+                ]
+              }
             }
           }
         ]
