@@ -73,6 +73,8 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `scan-destructive` | Destructive command/code scanner |
 | `safe-exec` | Scan then exec with a default-deny (scrubbed) environment; exit 99 when blocked |
 | `snapshot-baseline` | Age out stale ungoverned snapper snapshots |
+| `resource-watch` | Runaway/orphan CPU+GPU burn guard: coverage correlation, warn→SIGTERM→SIGKILL |
+| `checkpoint record\|verify\|gate` | Hash-chained checkpoint provenance; refuse teardown/upload unverified |
 | `scan-yara` | YARA-X rules scan (optional `yara` feature) |
 
 Capsule entrypoints (`scan`, `diff-audit`, `profile_emit`, `report`) are
@@ -85,6 +87,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/INSTALL-GATE.md](docs/INSTALL-GATE.md) — `bhote gate`
 - [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md) — systemd privilege split
 - [docs/REGISTRY.md](docs/REGISTRY.md) — behavior registry design
+- [docs/RESOURCE-WATCH.md](docs/RESOURCE-WATCH.md) — resource-watch guard & checkpoint provenance
 
 ## Architecture & Integration Seams
 
@@ -182,6 +185,8 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Fail-closed launch (`bhote run`):** refuses to run if `zandbox < 0.2.0` or required kernel isolation (e.g., Landlock) is unavailable (unless `--best-effort` is passed).
 - **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
 - **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
+- **Resource-watch guard (`bhote resource-watch`):** sustained CPU/GPU burn (percent-of-core, GPU memory held, or GPU fd held when probing is unavailable) with no live session-ledger runner, fresh heartbeat, supervising flock holder, or allowlist coverage escalates warn → SIGTERM → SIGKILL on configurable clocks. Warn-only by default; `--enforce` needs a coverage source or explicit `--enforce-uncovered`; never signals pid ≤ 1, self/ancestors, uid 0, other uids, zombies, or kernel threads; `(pid, starttime)` re-verified before `kill(2)`; GPU probe fail-soft; NDJSON events, exit 0/2/1. Fake-`/proc`-testable core. Systemd user unit: `docs/examples/bhote-resource-watch.service`. See [docs/RESOURCE-WATCH.md](docs/RESOURCE-WATCH.md).
+- **Checkpoint provenance (`bhote checkpoint record|verify|gate`):** streaming SHA-256 of every checkpoint file (symlinks refused), structural loadability for safetensors/zip/JSON, operator load probe for pickle-shaped weights (never unpickled here), hash-chained NDJSON manifest with run/session/revision provenance. `gate --purpose teardown|upload -- <cmd>` runs the command only when hash *and* loadability re-verify; an unverified checkpoint is refused with exit 1 and the command never runs.
 - **Mass-delete guard (`bhote delete-guard watch|status`):** inotify delete-burst detection over `$HOME` (default >60 deletes/10s, battle-tuned EXCLUDE for package/build/agent churn), culprit attribution via `/proc` directory-fd holders, classify human/scope/tree/self, SIGKILL only the culprit (never human/root), HOME-wide no-culprit kill-list net, cooldown, dry-run, NDJSON alarms. Systemd user unit: `docs/examples/bhote-delete-guard.service`.
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
 - **Ed25519-signed manifests (`bhote keygen` / `sign-manifest` / `verify-manifest`):** signs the exact bytes of a quarantine `manifest.json` or wrap record into a non-breaking `<manifest>.sig.json` sidecar (`bhote.signed_manifest.v1`, domain-separated `bhote.manifest.v1\0` prefix), so a tampered manifest — or one re-signed by a different key — fails verification closed. Private keys are hex files created `0o600` (default `~/.local/state/bhote/signing.key`), never printed, and `*.key` is gitignored; keep them out of version control.
