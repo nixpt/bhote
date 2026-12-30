@@ -78,6 +78,9 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `checkpoint record\|verify\|gate` | Hash-chained checkpoint provenance; refuse teardown/upload unverified |
 | `scan-yara` | YARA-X rules scan (optional `yara` feature) |
 | `fingerprint-mask show\|materialize` | Wave 3 strict mask fragment + generic normalize files (synthetic machine-id, os-release, resolv.conf, hosts, hostname, UTC) |
+| `agent-audit` | Audit & losslessly repair AI-agent permission configs (`~/.claude`, `~/.cece`, `~/.config/opencode`) |
+| `scan-secrets` | Zero-network secrets scanner (`BH-SEC-*`) and `.gitignore`-tracked VCS hygiene check (`--vcs`) |
+| `posture` | Evaluate declarative TOML/JSON host-posture rules (`process_allowlist`/`denylist`, `child_guard`, `network_guard`) |
 
 Capsule entrypoints (`scan`, `diff-audit`, `profile_emit`, `report`) are
 listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies).
@@ -93,6 +96,9 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/RESOURCE-WATCH.md](docs/RESOURCE-WATCH.md) — resource-watch guard & checkpoint provenance
 - [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
+- [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
+- [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow
+- [SECURITY.md](SECURITY.md) — vulnerability reporting, security invariants, and boundaries
 
 ## Architecture & Integration Seams
 
@@ -540,3 +546,10 @@ bhote ebpf-watch --map-pin /sys/fs/bpf/bhote_events --fault-threshold 1000 --rea
 printf '{"pid":42,"kind":"fault","value":1000}\n' | bhote ebpf-watch --eval - --fault-threshold 1000 --strict
 ```
 
+## Workspace Crates & Host Audit / Posture
+
+Three standalone zero-network crates live under `crates/` and are wired into the `bhote` CLI (see [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md)):
+
+- `crates/bhote-agent-audit` (`bhote agent-audit [--fix] [--json]`): audits and losslessly repairs AI-agent permission configs (`~/.claude`, `~/.cece`, `~/.config/opencode`).
+- `crates/bhote-secrets` (`bhote scan-secrets [--vcs] [--json] [--strict] [PATH]`): regex secrets scanner (`BH-SEC-*`) with redacted evidence and `.gitignore`-tracked VCS hygiene audit (`BH-VCS-001`).
+- `crates/bhote-posture` (`bhote posture [--policy-dir policies] [--json] [--strict]`): declarative TOML/JSON host-posture evaluator (`process_allowlist`, `process_denylist`, `child_guard`, `network_guard`) over `/proc`.
