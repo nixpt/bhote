@@ -220,6 +220,24 @@ fn backdate_atime(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A manifest `rel_path` must be a plain relative path staying inside
+/// the trap dir: no absolute paths, no `..`, no `.`/empty components.
+/// Validated on load so `check` (which reads and backdates atime, often
+/// as root), its re-arm loop, and `remove` all share the same guard —
+/// a crafted manifest must not point any of them outside the trap dir.
+fn validate_rel_path(rel: &Path) -> Result<()> {
+    let mut components = rel.components().peekable();
+    if components.peek().is_none() {
+        bail!("trap manifest path is empty");
+    }
+    for component in components {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            bail!("trap manifest path escapes trap dir: {}", rel.display());
+        }
+    }
+    Ok(())
+}
+
 fn load_manifest(dir: &Path) -> Result<(PathBuf, TrapManifest)> {
     let trap_dir = dir
         .canonicalize()
@@ -230,6 +248,20 @@ fn load_manifest(dir: &Path) -> Result<(PathBuf, TrapManifest)> {
     let manifest: TrapManifest = serde_json::from_str(&raw).context("parse trap manifest")?;
     if manifest.schema != SCHEMA {
         bail!("unsupported trap manifest schema `{}`", manifest.schema);
+    }
+    for entry in &manifest.entries {
+        validate_rel_path(&entry.rel_path)?;
+        // Lexically inside is not enough if an intermediate directory was
+        // swapped for a symlink out of the trap dir.
+        if let Some(parent) = trap_dir.join(&entry.rel_path).parent()
+            && let Ok(canonical_parent) = parent.canonicalize()
+            && !canonical_parent.starts_with(&trap_dir)
+        {
+            bail!(
+                "trap manifest path escapes trap dir via symlinked parent: {}",
+                entry.rel_path.display()
+            );
+        }
     }
     Ok((trap_dir, manifest))
 }
@@ -312,7 +344,11 @@ pub fn check(dir: &Path) -> Result<(String, Vec<serde_json::Value>)> {
     for entry in &mut refreshed.entries {
         let path = trap_dir.join(&entry.rel_path);
         // Re-arm: backdate again so the next foreign read moves atime.
-        let _ = backdate_atime(&path);
+        // Never follow a swapped-in symlink: utimensat would backdate
+        // the link target, wherever it points.
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let _ = backdate_atime(&path);
+        }
         if let Ok(meta) = fs::metadata(&path) {
             entry.atime_epoch_s = meta.atime();
         }
@@ -328,18 +364,7 @@ pub fn remove(dir: &Path) -> Result<serde_json::Value> {
     let (trap_dir, manifest) = load_manifest(dir)?;
     let mut removed = Vec::new();
     for entry in &manifest.entries {
-        // Manifest paths must stay inside the trap dir.
-        if entry.rel_path.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::RootDir
-            )
-        }) {
-            bail!(
-                "trap manifest path escapes trap dir: {}",
-                entry.rel_path.display()
-            );
-        }
+        validate_rel_path(&entry.rel_path)?;
         let path = trap_dir.join(&entry.rel_path);
         if path.exists() || path.symlink_metadata().is_ok() {
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
@@ -460,6 +485,39 @@ mod tests {
         fs::write(dir.join("real.txt"), "keep me").unwrap();
         assert!(plant(&dir).is_err());
         assert_eq!(fs::read_to_string(dir.join("real.txt")).unwrap(), "keep me");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn crafted_manifest_paths_are_rejected_everywhere() {
+        let dir = temp_trap("crafted");
+        plant(&dir).unwrap();
+        let manifest_path = dir.join(MANIFEST_NAME);
+        let original = fs::read_to_string(&manifest_path).unwrap();
+        for evil in [
+            "../outside.txt",
+            "/etc/passwd",
+            "tpm2/../../outside.txt",
+            ".",
+            "",
+        ] {
+            let mut manifest: TrapManifest = serde_json::from_str(&original).unwrap();
+            manifest.entries[0].rel_path = PathBuf::from(evil);
+            fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(check(&dir).is_err(), "check must reject {evil:?}");
+            assert!(remove(&dir).is_err(), "remove must reject {evil:?}");
+        }
+        // Symlinked intermediate dir escaping the trap dir is rejected too.
+        fs::write(&manifest_path, &original).unwrap();
+        let outside = dir.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::remove_dir_all(dir.join("tpm2")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("tpm2")).unwrap();
+        assert!(check(&dir).is_err(), "check must reject symlinked parent");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }
