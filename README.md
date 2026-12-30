@@ -42,6 +42,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Read-only confinement** via `crush-run --fs-read-only --fs-root <target> --crypto`.
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
 - **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
+- **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -136,14 +137,18 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote quarantine /path/to/suspect --reason "high entropy payload"
 ./host/target/release/bhote restore <quarantine-id>
 
-# 6. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
+# 6. Render HTML, CSV, SVG, and SARIF 2.1.0 reports (add --font for outlined glyphs, --strict to gate)
 ./host/target/release/bhote report --input /tmp/scan.json \
   --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
+  --sarif /tmp/report.sarif \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
 
 # 7. Gate profile changes: flag anything widened (egress, writes, namespaces, limits)
 ./host/target/release/bhote profile-diff /tmp/old-profile.json /tmp/new-profile.json --strict
 ./host/target/release/bhote profile-diff /tmp/old-profile.json /tmp/new-profile.json --json
+
+# SARIF can also be written to stdout for `github/codeql-action/upload-sarif`
+./host/target/release/bhote report --input /tmp/scan.json --format sarif > /tmp/report.sarif
 ```
 
 Notes:
