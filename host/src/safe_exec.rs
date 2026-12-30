@@ -15,6 +15,11 @@
 //! - `warn` — scan and report, always execute.
 //! - `off` — no scan; just exec (escape route, use sparingly).
 //!
+//! The child environment is scrubbed default-deny in every mode
+//! (see `env_scrub`): synthetic `PATH` plus `--env-allow`
+//! passthroughs declared by name. `off` skips the scan, not the
+//! scrub.
+//!
 //! Exit codes: `99` when the scan blocks, otherwise the wrapped
 //! command's exit code (via `exec`, this process becomes the command).
 

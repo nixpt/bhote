@@ -83,6 +83,13 @@ CLI package, or AI-agent PR can ship:
      declared by the caller (`--protect` / `--protect-env`), never
      hardcoded. `safe-exec` composes it: scan the command line and any
      referenced script, then exec, blocking with exit 99 on hard-deny.
+     The exec'd child environment is default-deny (synthetic `PATH`
+     plus `--env-allow` passthroughs declared by name), closing the
+     environment fingerprint fields — `XDG_SESSION_TYPE`/desktop,
+     `USER`, `LANG`/`LC_*`, `TZ`, `SSH_*`, CI markers, `*_PROXY`,
+     `LD_PRELOAD`/`LD_LIBRARY_PATH`, `NODE_OPTIONS`, container
+     markers — and keeping exported secrets out of the child. The
+     same scrub applies to `run`/`session run` profile launches.
    - `snapshot-baseline` ages out ungoverned (empty-cleanup) snapper
      snapshots create-first-then-delete, so a config never loses its
      last anchor snapshot.
@@ -99,7 +106,11 @@ by `host/` (`bhote`):
 - `deny_read: ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi", "/dev/tpm0", "/dev/tpmrm0"]`
 - `seccomp: "default"`, `drop_capabilities: []`
 - `namespaces: ["pid", "ipc", "uts", "user", "mount", "net"]`
-- `env_clear: true`, explicit `PATH`
+- `env_clear: true`, `env_allow: []`, explicit `PATH` — default-deny
+  child environment (synthetic `PATH` plus declared passthroughs
+  only); a profile omitting `env_clear` defaults to scrubbed, and
+  `profile-diff` flags scrub removal or an added `env_allow` entry
+  as widening
 - `cgroup`: bounded `pids_max`, `memory_max_mb`, `cpu_quota_pct`
 
 **Warning:** `zandbox` `0.1.x` has `GHSA-3f3h-pqxc-9g5q` (fd inheritance).
