@@ -1041,7 +1041,6 @@ fn cmd_doctor(json: bool, strict: bool, systemd_dir: Vec<PathBuf>) -> Result<Exi
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
