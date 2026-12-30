@@ -270,7 +270,8 @@ else
   git -c user.name="$GIT_USER" -c user.email="$GIT_EMAIL" \
     commit -m "chore(release): v${NEXT} [skip ci]" >/dev/null
 fi
-git tag -a "v${NEXT}" -m "bhote v${NEXT}"
+git -c user.name="$GIT_USER" -c user.email="$GIT_EMAIL" \
+  tag -a "v${NEXT}" -m "bhote v${NEXT}"
 log "tagged v${NEXT}"
 
 if git remote get-url origin >/dev/null 2>&1; then
