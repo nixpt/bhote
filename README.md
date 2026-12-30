@@ -18,6 +18,12 @@ Named after the **Bhote Kukur** ([Himalayan Sheepdog](https://en.wikipedia.org/w
 
 It works for **any** target app, package, binary bundle, or git diff — not just one desktop app.
 
+<p align="center">
+  <img src="assets/bhote.gif" alt="Bhote pack deterring wolves from the flock — bark first, bite last" width="480" />
+</p>
+
+<p align="center"><em>Not even one. Bark first, bite last.</em></p>
+
 **Current release: v0.19.1.**
 
 ## Platform
