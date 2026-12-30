@@ -73,6 +73,22 @@ CLI package, or AI-agent PR can ship:
    - Severity from rule `severity` metadata (default `high`); compile
      errors abort the scan, unreadable files/timeouts are `high` findings
      (fail-closed, never silent skips).
+7. **Agent Guards (host-side)**
+   - `scan-injection` vets untrusted content an agent is about to load
+     (agent-config files, skill files, tool manifests) for hidden
+     directives: zero-width/TAG/bidi obfuscation hard-denies, injection
+     phrasing and pipe-to-shell warn.
+   - `scan-destructive` vets commands/code for recursive delete of
+     home/root/bare-variable targets; site-specific protected trees are
+     declared by the caller (`--protect` / `--protect-env`), never
+     hardcoded. `safe-exec` composes it: scan the command line and any
+     referenced script, then exec, blocking with exit 99 on hard-deny.
+   - `snapshot-baseline` ages out ungoverned (empty-cleanup) snapper
+     snapshots create-first-then-delete, so a config never loses its
+     last anchor snapshot.
+   - Shared exit codes: scanners `0` clean / `1` warn / `2` hard-deny,
+     `safe-exec` `99` blocked; `--json` emits the standard
+     `{ ok, findings }` report shape.
 
 ## Enforcement Profile (`zandbox >= 0.2.0`)
 Strict fail-closed defaults emitted by `capsules/profile_emit.crush` and enforced
