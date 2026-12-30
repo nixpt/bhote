@@ -7,6 +7,7 @@
     {"id": "alpha",   "role": "scanner",   "territory": ["/srv/app", "/opt/bundles"]},
     {"id": "bravo",   "role": "trap",      "territory": ["/srv/app"]},
     {"id": "charlie", "role": "egress",    "territory": []},
-    {"id": "delta",   "role": "heartbeat", "territory": []}
+    {"id": "delta",   "role": "heartbeat", "territory": []},
+    {"id": "echo",    "role": "watch",     "territory": ["/etc/machine-id", "/sys/class/dmi/id"]}
   ]
 }

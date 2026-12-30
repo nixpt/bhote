@@ -8,6 +8,7 @@ user, itself sandboxed, with an empty capability set.
 |---|---|---|
 | bhote-trap-check(.timer) | root, CAP_DAC_OVERRIDE+FOWNER | canary decoys in other users' dirs, atime re-arm |
 | bhote-heartbeat(.timer) | root, no caps | reads 0700 root trap dir, appends heartbeat |
+| bhote-watch | root, CAP_SYS_ADMIN+DAC_READ_SEARCH | fanotify fingerprint-read watch; permission/classic mode needs CAP_SYS_ADMIN in the initial user namespace, attribution over other users' reads is root territory. Fail-closed unprivileged |
 | quarantine (CLI) | root when invoked | chmod/vault other users' files |
 | bhote-egress-proxy | bhote, no caps | CONNECT proxy on an unprivileged port needs no privilege |
 | bhote-pack(.timer) | bhote, no caps | periodic `pack check` quorum/stale evaluation, read-only |
@@ -70,6 +71,10 @@ config prerequisite is in place:
   bus; the bus must be readable by `bhote` (the tmpfiles default
   `/var/lib/bhote/pack-bus.ndjson` 0660 root:bhote covers the example
   config).
+- **bhote-watch** (Wave 5): `bhote watch` (notify-only default;
+  `--permission` is an allow-all spike, see `docs/WATCH.md`). Not
+  enabled by `--enable`; enable explicitly once the allowlist
+  (`--allow-pid`) matches the host's legitimate readers.
 - **bhote-heartbeat** (PR #8): `bhote heartbeat --trap-dir
   /var/lib/bhote/traps --out /var/lib/bhote/heartbeat.ndjson`.
 - **bhote-classify** (PR #9): `bhote classify --input
