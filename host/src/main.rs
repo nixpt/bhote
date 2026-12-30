@@ -11,6 +11,7 @@ mod inspect;
 mod egress;
 mod heartbeat;
 mod classify;
+mod pack;
 mod quarantine;
 mod report;
 mod session;
@@ -24,9 +25,9 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::{PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -281,6 +282,28 @@ enum Cmd {
         #[arg(long, default_value = "malicious", value_parser = ["malicious", "suspicious", "never"])]
         fail_on: String,
     },
+    /// Pack mode: many guardian dogs, quorum alarm, peer heartbeats.
+    /// With no subcommand, prints the verdict once; `--watch` runs the
+    /// daemon shape the systemd unit uses (verdict NDJSON per interval).
+    Pack {
+        /// Path to bhote.pack_config.v1 JSON (see policies/pack.example.json).
+        #[arg(long)]
+        config: PathBuf,
+        /// Override the config's bus path (e.g. systemd StateDirectory).
+        #[arg(long)]
+        bus: Option<PathBuf>,
+        /// Daemon mode: re-evaluate and emit a verdict every interval.
+        #[arg(long)]
+        watch: bool,
+        /// Watch interval in seconds.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+        /// Watch: stop after this many verdicts (default: forever).
+        #[arg(long)]
+        count: Option<u64>,
+        #[command(subcommand)]
+        action: Option<PackCmd>,
+    },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
         /// Path to JSON report file (or `-` for stdin).
@@ -464,6 +487,22 @@ enum TrapCmd {
         /// Trap directory previously planted.
         dir: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum PackCmd {
+    /// Show pack roster, territory overlaps, and current verdict.
+    Status,
+    /// Append an event to the shared bus as one dog.
+    Emit {
+        #[arg(long)] dog: String,
+        /// Event kind: heartbeat, or a finding kind.
+        #[arg(long)] kind: String,
+        #[arg(long, default_value = "info")] severity: String,
+        #[arg(long, default_value = "")] subject: String,
+    },
+    /// Evaluate quorum alarms + stale peers; exit 1 when not ok.
+    Check,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1536,6 +1575,60 @@ fn cmd_exceptions(cmd: ExceptionsCmd) -> Result<ExitCode> {
     }
 }
 
+fn cmd_pack(
+    config: PathBuf,
+    bus: Option<PathBuf>,
+    watch: bool,
+    interval: u64,
+    count: Option<u64>,
+    action: Option<PackCmd>,
+) -> Result<ExitCode> {
+    let mut cfg = pack::PackConfig::load(&config)?;
+    if let Some(bus) = bus {
+        cfg.bus = bus;
+    }
+    if watch && action.is_some() {
+        bail!("--watch is the daemon shape and takes no subcommand");
+    }
+    if interval == 0 {
+        bail!("--interval must be >= 1");
+    }
+    match action {
+        Some(PackCmd::Emit { dog, kind, severity, subject }) => {
+            let event = pack::emit(&cfg, &dog, &kind, &severity, &subject, pack::now_unix())?;
+            println!("{}", serde_json::to_string(&event)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(PackCmd::Status | PackCmd::Check) | None if !watch => {
+            let events = pack::read_bus(&cfg.bus)?;
+            let verdict = pack::check(&cfg, &events, pack::now_unix());
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+            Ok(if verdict.ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        None => {
+            // Daemon shape (`bhote pack --config ... --bus ... --watch`,
+            // as bhote-pack.service runs it): one compact verdict line
+            // per interval, forever unless --count bounds it. A not-ok
+            // verdict is reported, not exited on: Restart=on-failure
+            // would otherwise crash-loop the daemon on every alarm.
+            let mut seq = 0u64;
+            loop {
+                seq += 1;
+                let events = pack::read_bus(&cfg.bus)?;
+                let verdict = pack::check(&cfg, &events, pack::now_unix());
+                println!("{}", serde_json::to_string(&verdict)?);
+                std::io::stdout().flush().ok();
+                if count.is_some_and(|c| seq >= c) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(interval));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(_) => unreachable!("emit/status/check handled above"),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -1643,6 +1736,8 @@ fn main() -> ExitCode {
             heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
         }
         Cmd::Classify { input, fail_on } => classify::cmd_classify(input, fail_on),
+        Cmd::Pack { config, bus, watch, interval, count, action } =>
+            cmd_pack(config, bus, watch, interval, count, action),
         Cmd::Report {
             input,
             format,

@@ -302,3 +302,38 @@ fields are rejected rather than silently defaulted. `--fail-on
 malicious|suspicious|never` controls the exit code (other values are
 rejected, never silently treated as `malicious`).
 Fixtures: `fixtures/access_{genuine,malicious}.ndjson`.
+
+## The Pack (`bhote pack`)
+
+Bhote is named for the [Himalayan Sheepdog](https://en.wikipedia.org/wiki/Himalayan_Sheepdog),
+and traditionally there is never just one dog: a pack works together to
+safeguard the flock from predators, each dog watching its own ground.
+Pack mode is that model in code — multiple guardian instances sharing
+one event bus, and no single dog can raise the alarm alone.
+
+- **Roles** — each dog is a `scanner`, `trap`, `egress`, or `heartbeat`
+  instance.
+- **Territory** — paths assigned per dog; overlaps are reported so
+  double-watched and unwatched ground is visible.
+- **Shared event bus** — one append-only NDJSON file
+  (`bhote.pack_event.v1`) every dog writes findings and heartbeats to.
+- **Quorum alarm** — a subject becomes a critical pack alarm only when
+  N distinct dogs report it. One dog barking is noise; the pack
+  agreeing is a predator.
+- **Peer stale detection** — a dog whose heartbeat is older than
+  `stale_after_secs` (or missing) is reported stale. One dog sleeps,
+  the pack notices.
+
+```bash
+# config: policies/pack.example.json (bhote.pack_config.v1)
+bhote pack --config pack.json emit --dog alpha --kind heartbeat
+bhote pack --config pack.json emit --dog bravo --kind canary_trap_triggered \
+  --severity critical --subject /srv/app/blob.bin
+bhote pack --config pack.json check   # exit 1 on quorum alarm or stale peer
+bhote pack --config pack.json status  # roster verdict as JSON
+bhote pack --config pack.json --bus /var/lib/bhote/pack-bus.ndjson --watch
+# daemon shape (bhote-pack.service): verdict NDJSON every --interval secs
+# (default 30; --count N bounds it). --bus overrides the config bus path.
+# Bus reads stream line-by-line with caps (100k events, 64 KiB/line);
+# past the cap the read fails loud telling you to rotate the bus.
+```
