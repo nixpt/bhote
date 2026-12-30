@@ -4,6 +4,9 @@ version = "0.29.0"
 edition = "2024"
 description = "Fail-closed zandbox (>=0.2.0) launcher and PATH-shim wrapper for bhote"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/nixpt/bhote"
+keywords = ["security", "sandbox", "zandbox", "guard", "linux"]
+categories = ["command-line-utilities", "os::linux-apis"]
 
 [[bin]]
 name = "bhote"
@@ -38,6 +41,6 @@ tar = "0.4"
 zandbox = "0.2.0"
 inotify = "0.11"
 regex = "1"
-bhote-agent-audit = { path = "../crates/bhote-agent-audit" }
-bhote-secrets = { path = "../crates/bhote-secrets" }
-bhote-posture = { path = "../crates/bhote-posture" }
+bhote-agent-audit = { version = "0.1.0", path = "../crates/bhote-agent-audit" }
+bhote-secrets = { version = "0.1.0", path = "../crates/bhote-secrets" }
+bhote-posture = { version = "0.1.0", path = "../crates/bhote-posture" }

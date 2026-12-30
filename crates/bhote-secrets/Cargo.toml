@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Zero-network regex secrets scanner and VCS .gitignore hygiene auditor"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/nixpt/bhote"
+keywords = ["security", "secrets", "scanner", "git", "audit"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 regex = "1"
