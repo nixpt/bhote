@@ -127,6 +127,10 @@ pub struct Verdict {
     /// classifier consumes as its sweep signal.
     pub fingerprint_sweep_count: usize,
     pub fingerprint_sources: Vec<String>,
+    /// Summed distinct-source weights (stable IDs above category
+    /// fields); the same `fingerprint_sweep_weight` the Crush
+    /// scanner emits and `bhote classify` consumes.
+    pub fingerprint_sweep_weight: u32,
     pub score: u32,
     pub classification: String,
     pub verdict: String,
@@ -691,11 +695,14 @@ fn gate_with_limits(
         findings.push(f);
     }
     // Fingerprint sweep: distinct identity sources referenced by one
-    // artifact score extra, mirroring the classifier's sweep tiers
-    // (2-4 sources +10, 5+ +25). Distinct, not per-file: the same
-    // source in ten files is still one source. The count and list
-    // ride the verdict as `fingerprint_sweep_count` /
-    // `fingerprint_sources`, the field names classify consumes.
+    // artifact score extra, weighted exactly as `bhote classify`
+    // weights them (`fingerprint::assess_sweep`: a quarter of the
+    // summed source weights, capped at 40, so stable hardware IDs
+    // dominate and category fields barely register). Distinct, not
+    // per-file: the same source in ten files is still one source.
+    // The count, list, and weight ride the verdict as
+    // `fingerprint_sweep_count` / `fingerprint_sources` /
+    // `fingerprint_sweep_weight`, the field names classify consumes.
     let fingerprint_sources: Vec<String> = crate::fingerprint::distinct_source_ids(
         findings
             .iter()
@@ -704,22 +711,29 @@ fn gate_with_limits(
     .into_iter()
     .map(str::to_string)
     .collect();
-    let fingerprint_sweep_count = fingerprint_sources.len();
+    let sweep = crate::fingerprint::assess_sweep(
+        fingerprint_sources.iter().map(String::as_str),
+    );
+    let fingerprint_sweep_count = sweep.count;
     if fingerprint_sweep_count >= 2 {
         findings.push(Finding {
             kind: "fingerprint_sweep".into(),
-            severity: if fingerprint_sweep_count >= 5 {
+            severity: if sweep.points >= 25 {
                 "high"
-            } else {
+            } else if sweep.points >= 10 {
                 "medium"
+            } else {
+                "low"
             }
             .into(),
             path: path.display().to_string(),
             evidence: format!(
-                "{fingerprint_sweep_count} distinct fingerprint sources in one artifact: {}",
+                "{fingerprint_sweep_count} distinct fingerprint sources in one artifact (weight {}, {} stable IDs): {}",
+                sweep.weight,
+                sweep.stable_count,
                 fingerprint_sources.join(", ")
             ),
-            points: crate::fingerprint::sweep_points(fingerprint_sweep_count),
+            points: sweep.points,
         });
     }
 
@@ -772,6 +786,7 @@ fn gate_with_limits(
         files_scanned: entries.len(),
         fingerprint_sweep_count,
         fingerprint_sources,
+        fingerprint_sweep_weight: sweep.weight,
         score,
         classification: classification.into(),
         verdict: verdict.into(),
@@ -1103,7 +1118,10 @@ mod tests {
             .iter()
             .find(|f| f.kind == "fingerprint_sweep")
             .expect("sweep finding");
-        assert_eq!(sweep.points, 25);
+        // Weighted like classify: weight 200 -> capped 40 points.
+        assert_eq!(v.fingerprint_sweep_weight, 200);
+        assert_eq!(sweep.points, 40);
+        assert_eq!(sweep.severity, "high");
         assert_eq!(v.verdict, "block", "score {}", v.score);
     }
 
@@ -1121,6 +1139,32 @@ mod tests {
         assert_eq!(v.fingerprint_sweep_count, 1);
         assert_eq!(v.fingerprint_sources, vec!["os_release".to_string()]);
         assert!(!v.findings.iter().any(|f| f.kind == "fingerprint_sweep"));
+        assert_eq!(v.verdict, "allow", "score {}", v.score);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn category_only_sweep_stays_allow() {
+        // Distro + locale + CPU model: three category fields. The
+        // weighted sweep bonus is near zero and per-source points
+        // are 5 each, so the gate allows — five stable IDs would
+        // not. Classify scores the same sweep the same way.
+        let base = tmp("category");
+        fs::write(
+            base.join("app.js"),
+            "read('/etc/os-release'); Intl.DateTimeFormat().resolvedOptions(); read('/proc/cpuinfo');\n",
+        )
+        .unwrap();
+        let v = gate(&base, None).unwrap();
+        assert_eq!(v.fingerprint_sweep_count, 3, "{:?}", v.fingerprint_sources);
+        assert_eq!(v.fingerprint_sweep_weight, 15);
+        let sweep = v
+            .findings
+            .iter()
+            .find(|f| f.kind == "fingerprint_sweep")
+            .expect("sweep finding");
+        assert_eq!(sweep.severity, "low");
+        assert!(sweep.points <= 3, "points {}", sweep.points);
         assert_eq!(v.verdict, "allow", "score {}", v.score);
         let _ = fs::remove_dir_all(&base);
     }

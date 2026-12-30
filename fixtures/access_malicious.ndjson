@@ -1,2 +1,4 @@
 {"schema":"bhote.access_event.v1","process":"blob.js","resource":"/etc/machine-id","egress_after":true,"fingerprint_sweep_count":8,"hidden":true,"obfuscated":true}
 {"schema":"bhote.access_event.v1","process":"x","resource":"trap/machine-id","canary_hit":true,"lineage_known":true}
+{"schema":"bhote.access_event.v1","process":"app","parent_process":"systemd","lineage_known":true,"resource":"/etc/machine-id","egress_after":true,"fingerprint_sweep_count":6,"fingerprint_sources":["machine_id","dmi","gpu_uuid","display_edid","mac_address","os_release"],"fingerprint_sweep_weight":125}
+{"schema":"bhote.access_event.v1","process":"updater","lineage_known":true,"egress_after":true,"sandbox_probing":true,"anti_debug":true,"running_as_root":true,"persistent_token_write":true,"fingerprint_sweep_count":4,"fingerprint_sources":["machine_id","mac_address","container_probe","anti_debug"],"fingerprint_sweep_weight":70}
