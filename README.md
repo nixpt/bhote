@@ -74,6 +74,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `safe-exec` | Scan then exec with a default-deny (scrubbed) environment; exit 99 when blocked |
 | `snapshot-baseline` | Age out stale ungoverned snapper snapshots |
 | `scan-yara` | YARA-X rules scan (optional `yara` feature) |
+| `fingerprint-mask show\|materialize` | Wave 3 strict mask fragment + generic normalize files (synthetic machine-id, os-release, resolv.conf, hosts, hostname, UTC) |
 
 Capsule entrypoints (`scan`, `diff-audit`, `profile_emit`, `report`) are
 listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies).
@@ -85,6 +86,8 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/INSTALL-GATE.md](docs/INSTALL-GATE.md) — `bhote gate`
 - [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md) — systemd privilege split
 - [docs/REGISTRY.md](docs/REGISTRY.md) — behavior registry design
+- [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
+- [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
 
 ## Architecture & Integration Seams
 
@@ -116,6 +119,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - **Hash-chained session ledger:** `bhote session run` records a `start` entry before spawning the sandboxed child and an `exit` entry after it (command, resolved executable SHA-256, profile target/SHA-256, cwd, uid, runner pid, timestamps, duration, exit code/signal/timeout/error). Entries are single-write NDJSON lines with `seq`, `prev_hash`, and a canonical SHA-256 `hash` over the entry; `bhote session verify [--expect-head <hash>]` detects edits, reordering, insertions, missing exits, and (when the head is pinned externally) truncation. Writes use `0600` ledger files and a short-lived lock file; the chain is tamper-evident, not tamper-proof, so publish the head hash separately if truncation matters.
 - **Archive scanner:** `bhote archive <file> [--json] [--strict]` inspects tar, tar.gz, and zip files without extracting: flags `..`/absolute/Windows-drive paths, symlink/hardlink escapes, special files, setuid/setgid bits, embedded ELF/scripts/nested archives, duplicate entries, unknown/unsupported entries, and decompression bombs (entry/total size, ratio, entry-count caps via `--max-entries`, `--max-uncompressed-mb`, `--max-entry-mb`, `--max-ratio`). Output uses the same `{ ok, findings }` JSON shape as reports, so it pipes directly into `bhote report`.
 - **Signed, expiring exceptions:** `bhote report --exceptions <file> --exceptions-key <ed25519-pubkey>` suppresses only findings matched by an Ed25519-signed `bhote.signed_exceptions.v1` manifest (per-rule kind, path glob, optional host scope, required expiry and reason). Expired/out-of-scope rules are ignored; invalid rules or a bad/tampered signature fail closed; `suppressed` findings and key metadata remain in the report and `ok`/`--strict` are recomputed from the remaining high/critical findings.
+- **Fingerprint-mask (Wave 3):** opt-in `fingerprint_mask` profile fragment denies DMI/firmware/ACPI-EFI, GPU UUID, boot_id, battery, Bluetooth, block, TPM, input, KVM and machine-id sources via Landlock read-allowlist exclusion (fail-closed without a narrow `--allow-ro` allowlist; per-mask opt-in/opt-out with documented breakage, `profile-diff` gates removal). Generic normalize files (per-app synthetic machine-id, os-release/resolv.conf/hosts/hostname, UTC localtime) are materialized by `bhote fingerprint-mask materialize`; bind-mounting them inside `run` and netns MAC/gateway hiding wait for zandbox bind + egress veth/nft wiring — originals are denied meanwhile, not faked. See [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md).
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -392,7 +396,7 @@ Signed exception notes:
 Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Egress allowlist:** `egress_mode: "proxy_allowlist"` + `allow_egress: ["api.example.com"]` profiles are validated by the host, and `bhote egress-proxy --allow api.example.com` runs the tested CONNECT proxy — but `bhote run` refuses to launch allowlist profiles until the veth wiring lands (fail closed; see [`docs/EGRESS.md`](docs/EGRESS.md)).
-- **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
+- **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`. A `fingerprint_mask`-enabled profile requires that allowlist (narrow: even `/usr` covers `/usr/lib/os-release`) and refuses `--best-effort`.
 
 ## GitHub Action: diff-audit PR gate
 
