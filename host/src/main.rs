@@ -156,6 +156,7 @@ enum Cmd {
         /// /etc/systemd/system, /usr/lib/systemd/system, /lib/systemd/system).
         #[arg(long)]
         systemd_dir: Vec<PathBuf>,
+    },
     /// Run a sandboxed command while recording a hash-chained provenance ledger.
     Session {
         #[command(subcommand)]
