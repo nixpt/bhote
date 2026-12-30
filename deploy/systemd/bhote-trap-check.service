@@ -1,0 +1,18 @@
+[Unit]
+Description=bhote canary trap check (root)
+# Prerequisite: companion PR #6 (bhote trap) merged, and traps planted once:
+#   bhote trap plant /var/lib/bhote/traps
+
+[Service]
+Type=oneshot
+User=root
+# PR #6 CLI: bhote trap check <dir>  (positional; there is no --dir flag)
+ExecStart=/usr/local/bin/bhote trap check /var/lib/bhote/traps
+# Decoys may live in other users' directories and check re-arms atime,
+# which needs CAP_FOWNER; CAP_DAC_OVERRIDE reads them regardless of owner.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/bhote

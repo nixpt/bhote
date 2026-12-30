@@ -1,0 +1,18 @@
+[Unit]
+Description=bhote heartbeat (root: trap status, dead-man)
+# Prerequisite: companion PR #8 (bhote heartbeat) merged.
+
+[Service]
+Type=oneshot
+User=root
+# PR #8 CLI: bhote heartbeat [--trap-dir <dir>] [--out <ndjson>] ...
+ExecStart=/usr/local/bin/bhote heartbeat --trap-dir /var/lib/bhote/traps --out /var/lib/bhote/heartbeat.ndjson
+# Root uid only to read the 0700 root-owned trap dir and append the
+# heartbeat file in the root-owned state dir; no capabilities needed
+# beyond owner access.
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/bhote

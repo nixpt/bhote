@@ -1,0 +1,37 @@
+[Unit]
+Description=bhote egress allowlist proxy (unprivileged)
+After=network.target
+# Prerequisite: companion PR #1 (bhote egress-proxy) merged, and the
+# allowlist set in /etc/bhote/egress.env (install-systemd.sh seeds it
+# fail-closed with only example.invalid; edit before relying on it).
+
+[Service]
+Type=simple
+# A CONNECT proxy needs no privilege: it binds an unprivileged port
+# (>1024) and dials out. No root, no CAP_NET_ADMIN, no
+# CAP_NET_BIND_SERVICE. If veth/nftables wiring is ever added, it
+# belongs in a separate root unit, not in this proxy.
+User=bhote
+Group=bhote
+# PR #1 CLI: bhote egress-proxy --allow <host[:port]>... [--listen <addr>]
+# (repeatable --allow, required; there is no --profile flag).
+# $BHOTE_EGRESS_ALLOW is a standalone word, so systemd word-splits it
+# into one --allow argument per allowlisted destination.
+EnvironmentFile=/etc/bhote/egress.env
+ExecStart=/usr/local/bin/bhote egress-proxy $BHOTE_EGRESS_ALLOW --listen 127.0.0.1:18080
+Restart=on-failure
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
