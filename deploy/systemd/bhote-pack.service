@@ -1,27 +1,34 @@
 [Unit]
-Description=bhote pack daemon (root: territories, quorum alarm)
-After=network.target
+Description=bhote pack quorum check (unprivileged)
 Documentation=https://github.com/nixpt/bhote
+# Prerequisite: companion PR #10 (bhote pack) merged, and a root-owned
+# pack config at /etc/bhote/pack.json (see policies/pack.example.json in
+# that PR; its "bus" path is where dogs append events with
+# `bhote pack --config ... emit ...`).
 
 [Service]
-Type=simple
-User=root
-ExecStart=/usr/local/bin/bhote pack --config /etc/bhote/pack.json --bus /var/lib/bhote/pack-bus.ndjson --watch
-Restart=on-failure
-# Root only for territory access + alarm action; drop everything else.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+Type=oneshot
+# PR #10 has no pack daemon: the CLI is
+#   bhote pack --config <path> status|emit|check
+# with no --bus/--watch flags (the bus path lives in the config file).
+# So this unit is a periodic oneshot `check` (see bhote-pack.timer);
+# it exits 1 on quorum alarm or stale peers. Check only reads the
+# config and bus, so it runs unprivileged with no capabilities; the
+# bus file must be group-readable by bhote (tmpfiles creates the
+# default /var/lib/bhote/pack-bus.ndjson 0660 root:bhote).
+User=bhote
+Group=bhote
+ExecStart=/usr/local/bin/bhote pack --config /etc/bhote/pack.json check
+CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 LockPersonality=true
 RestrictSUIDSGID=true
-ReadWritePaths=/var/lib/bhote /var/log/bhote
-StateDirectory=bhote
-LogsDirectory=bhote
-
-[Install]
-WantedBy=multi-user.target
+RestrictAddressFamilies=AF_UNIX
+UMask=0077

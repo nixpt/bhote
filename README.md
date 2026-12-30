@@ -147,9 +147,10 @@ Notes:
 
 ## Privilege split (systemd)
 
-Root only for enforcement (pack, egress proxy, traps, heartbeat,
-quarantine); scan/classify/registry-validate run as unprivileged `bhote`
-with empty capability set. Units in `deploy/systemd/`, install via
+Root only where enforcement truly needs it (canary traps, heartbeat,
+quarantine); the egress proxy, pack quorum check, classify, and
+registry-validate run as unprivileged `bhote` with empty capability
+set. Units in `deploy/systemd/`, install via
 `sudo scripts/install-systemd.sh`. See [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md).
 
 ## CI

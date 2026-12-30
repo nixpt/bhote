@@ -1,10 +1,20 @@
 [Unit]
 Description=bhote registry validate (unprivileged, offline)
+# Prerequisite: companion PR #7 (behavior registry) merged so that
+# scripts/validate-registry.py exists in the checkout;
+# install-systemd.sh installs it to /usr/local/share/bhote/ and only
+# installs this unit when the validator is present. Place registry
+# bundle JSON files (root-owned 0644) in /etc/bhote/registry/.
+
 [Service]
 Type=oneshot
 User=bhote
 Group=bhote
-ExecStart=/usr/bin/python3 /usr/local/share/bhote/validate-registry.py /etc/bhote/registry
+# PR #7 validator takes JSON bundle file paths, not a directory
+# (a directory argument raises IsADirectoryError), so expand the
+# bundle glob. With no bundles present the glob stays literal and
+# the validator fails loudly instead of passing vacuously.
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 /usr/local/share/bhote/validate-registry.py /etc/bhote/registry/*.json'
 CapabilityBoundingSet=
 NoNewPrivileges=true
 ProtectSystem=strict
