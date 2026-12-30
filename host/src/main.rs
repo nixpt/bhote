@@ -26,6 +26,7 @@ mod guards;
 mod injection;
 mod safe_exec;
 mod snapshot;
+mod input_watch;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -449,6 +450,18 @@ enum Cmd {
         log_file: Option<PathBuf>,
         /// Snapper config names (default: home root).
         configs: Vec<String>,
+    },
+    /// Keyboard/mouse tracking watch: holders|scan|profile|trap-plant|trap-check.
+    InputWatch {
+        /// holders (live /proc fd scan) | scan <paths> | profile |
+        /// trap-plant <dir> | trap-check <dir>
+        action: String,
+        /// Allowlist an extra holder process basename (repeatable).
+        #[arg(long)]
+        allow: Vec<String>,
+        #[arg(long)]
+        json: bool,
+        paths: Vec<PathBuf>,
     },
     /// Scan files/directories with operator-supplied YARA rules (yara-x);
     /// emits the standard `{ ok, findings }` JSON report. Requires the
@@ -2218,6 +2231,8 @@ fn main() -> ExitCode {
             protect_env,
             command,
         } => cmd_safe_exec(mode, protect, protect_env, command),
+        Cmd::InputWatch { action, allow, json, paths } =>
+            input_watch::cmd_input_watch(&action, &paths, &allow, json),
         Cmd::SnapshotBaseline {
             dry_run,
             max_age_days,
