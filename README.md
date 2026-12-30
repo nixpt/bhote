@@ -112,7 +112,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
 - **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, added `env_allow` passthroughs, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
 - **Environment scrub (default-deny):** guarded children (`safe-exec`, and `run`/`session run` under a profile) do not inherit the caller's environment. The child gets a synthetic `PATH` (`/usr/local/bin:/usr/bin:/bin`, or the profile's `path_env`) plus only the variables the caller declares by name (`--env-allow NAME`, repeatable; `--allow-env` is the same flag; profiles may also declare `env_allow`). That closes the environment fingerprint fields at runtime — display server/desktop (`XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`), `USER`, locale/timezone (`LANG`, `LC_*`, `TZ`), `SSH_*`, CI markers, `*_PROXY`, code-injection hooks (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`), and container markers (`container`, `FLATPAK_ID`, `SNAP`) — and keeps exported secrets out of the child. Declaring a variable re-opens exactly that field; a declared variable that is unset stays absent. Profiles that omit `env_clear` default to scrubbed; only an explicit `env_clear: false` inherits, and `profile-diff` flags that (and any added `env_allow` entry) as widening.
-- **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion. Fingerprint findings become per-source rules (`fingerprint_<source>`), and a report's `fingerprint_sweep_count`/`fingerprint_sources` ride along as SARIF run properties (and a summary line in text reports).
+- **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion. Fingerprint findings become per-source rules (`fingerprint_<source>`), and a report's `fingerprint_sweep_count`/`fingerprint_sources`/`fingerprint_sweep_weight` ride along as SARIF run properties (and a summary line in text reports).
 - **Preflight diagnostics:** `bhote doctor [--json] [--strict] [--systemd-dir <dir>]` probes Landlock ABI, seccomp support, user namespaces, cgroup v2 controllers, and audits installed `bhote*.service`/`.timer` units (missing `ExecStart`, non-executable targets, shell-wrapped commands). Fails on missing Landlock/seccomp (or disabled userns for non-root), warns on optional cgroup/userns gaps, and with `--strict` also exits 1 on warnings.
 - **Hash-chained session ledger:** `bhote session run` records a `start` entry before spawning the sandboxed child and an `exit` entry after it (command, resolved executable SHA-256, profile target/SHA-256, cwd, uid, runner pid, timestamps, duration, exit code/signal/timeout/error). Entries are single-write NDJSON lines with `seq`, `prev_hash`, and a canonical SHA-256 `hash` over the entry; `bhote session verify [--expect-head <hash>]` detects edits, reordering, insertions, missing exits, and (when the head is pinned externally) truncation. Writes use `0600` ledger files and a short-lived lock file; the chain is tamper-evident, not tamper-proof, so publish the head hash separately if truncation matters.
 - **Archive scanner:** `bhote archive <file> [--json] [--strict]` inspects tar, tar.gz, and zip files without extracting: flags `..`/absolute/Windows-drive paths, symlink/hardlink escapes, special files, setuid/setgid bits, embedded ELF/scripts/nested archives, duplicate entries, unknown/unsupported entries, and decompression bombs (entry/total size, ratio, entry-count caps via `--max-entries`, `--max-uncompressed-mb`, `--max-entry-mb`, `--max-ratio`). Output uses the same `{ ok, findings }` JSON shape as reports, so it pipes directly into `bhote report`.
@@ -188,7 +188,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Ed25519-signed manifests (`bhote keygen` / `sign-manifest` / `verify-manifest`):** signs the exact bytes of a quarantine `manifest.json` or wrap record into a non-breaking `<manifest>.sig.json` sidecar (`bhote.signed_manifest.v1`, domain-separated `bhote.manifest.v1\0` prefix), so a tampered manifest — or one re-signed by a different key — fails verification closed. Private keys are hex files created `0o600` (default `~/.local/state/bhote/signing.key`), never printed, and `*.key` is gitignored; keep them out of version control.
 - **Canary traps (`bhote trap plant|check|remove`):** honeypot decoys for bypass detection — fake `machine-id`, TPM-ish files, a poisoned `.env` token, decoy API key and cookie, each with a unique canary value. Nothing legitimate reads them, so any atime movement, hash drift, or disappearance raises a `canary_trap_triggered` NDJSON alarm (exit 1) even if a sandbox loophole let something through. The manifest stores hashes/metadata only, never canary values; `plant` refuses non-empty dirs and `remove` only deletes its own decoys.
 - **Install gate (`bhote gate <artifact>`, Play Protect for Linux):** pre-install hash + scan + classify verdict (`allow`/`warn`/`block`, NDJSON, exit 0/2/1) for tarballs, AppImages, binaries, and directories; sidecar/manifest verification, optional quarantine on block. See [`docs/INSTALL-GATE.md`](docs/INSTALL-GATE.md).
-- **Fingerprint-source pack:** the Crush scanner and the install gate share one 42-source Linux pattern table (`host/src/fingerprint.rs`, mirrored in `src/scanner.crush` and parity-tested) — machine/boot IDs, DMI, TPM, GPU UUID, display EDID, battery/MAC/LUKS identifiers, EFI/ACPI, lockdown/taint, container/VM/anti-debug probing, session/locale/proxy environment, and other general identity sources, weighted with stable hardware IDs above category fields. One source alone is usually innocent; reports emit the distinct-source `fingerprint_sweep_count` plus `fingerprint_sources` (the field name `bhote classify` consumes), and the gate adds sweep points at 2–4 sources (+10) and 5+ (+25), mirroring the classifier tiers. Static strings only: constructed/obfuscated paths are invisible to this layer.
+- **Fingerprint-source pack:** the Crush scanner and the install gate share one 42-source Linux pattern table (`host/src/fingerprint.rs`, mirrored in `src/scanner.crush` and parity-tested) — machine/boot IDs, DMI, TPM, GPU UUID, display EDID, battery/MAC/LUKS identifiers, EFI/ACPI, lockdown/taint, container/VM/anti-debug probing, session/locale/proxy environment, and other general identity sources, weighted with stable hardware IDs above category fields. One source alone is usually innocent; reports emit the distinct-source `fingerprint_sweep_count`, `fingerprint_sources`, and `fingerprint_sweep_weight` (the field names `bhote classify` consumes), and the gate's sweep finding and the classifier score the sweep bonus identically (the gate still adds per-source finding points on top): a quarter of the summed source weights, capped at 40, so five category fields (distro/locale/…) barely register while five stable IDs score 25+. Static strings only: constructed/obfuscated paths are invisible to this layer.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
 ## Agent Guards (`host/` — `bhote`)
@@ -448,15 +448,37 @@ set. Units in `deploy/systemd/`, install via
 ## Access classifier (`bhote classify`)
 Genuine vs malicious is context, not one signal. NDJSON access events in
 (`bhote.access_event.v1`: declared caps/purpose, lineage, egress after,
-fingerprint sweep count, hidden/obfuscated, canary hit), NDJSON verdicts
-out (`bhote.access_verdict.v1`: score 0-100, classification, reasons).
+fingerprint sweep, hidden/obfuscated, canary hit), NDJSON verdicts
+out (`bhote.access_verdict.v1`: score 0-100, classification, reasons,
+plus the effective sweep count/sources/weight the verdict scored).
 Thresholds: <30 genuine, 30-69 suspicious, >=70 malicious; a canary hit
 floors the score at 90 (malicious) regardless of genuine-looking offsets.
-Events must carry `"schema":"bhote.access_event.v1"`; unknown/misspelled
-fields are rejected rather than silently defaulted. `--fail-on
+
+The sweep feed is the scanners'/gate's `fingerprint_sources` +
+`fingerprint_sweep_count` + `fingerprint_sweep_weight` (all optional;
+count-only producers keep the legacy 2–4/+10, 5+/+25 tiers). With the
+source list, sweep points are a quarter of the summed weights capped
+at 40 — stable hardware IDs (15–25 each) dominate, category fields
+(distro, locale, …) barely register, and no sweep alone reaches
+malicious. Named signals on top: sandbox-probing
+(container/cgroup/hypervisor/WSL checks), anti-debug
+(TracerPid/maps/inspector), and input-activity counting (+15 each,
+from explicit `sandbox_probing`/`anti_debug` flags, the source list,
+or the resource name); root+sweep (+15) and persistent-token-write+
+sweep (+20), which score only combined; purpose mismatch (+20 when a
+declared purpose covers neither the sensitive resource nor the
+sweep/probing); and egress-after-sweep correlation (+15 when
+unallowlisted egress follows a sweep with stable-ID substance, so
+locale+phone-home stays suspicious, not malicious). A heavy sweep
+(weighted points >= 30) floors at suspicious however genuine the
+offsets look. Events must carry `"schema":"bhote.access_event.v1"`;
+unknown/misspelled fields and unknown fingerprint source ids are
+rejected rather than silently defaulted. `--fail-on
 malicious|suspicious|never` controls the exit code (other values are
 rejected, never silently treated as `malicious`).
-Fixtures: `fixtures/access_{genuine,malicious}.ndjson`.
+Fixtures: `fixtures/access_{genuine,suspicious,malicious}.ndjson`
+(distro+locale genuine; heavy sweep + declared purpose and
+category+egress suspicious; stable sweep + egress malicious).
 
 ## The Pack (`bhote pack`)
 

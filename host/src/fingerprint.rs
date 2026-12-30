@@ -130,16 +130,84 @@ pub fn distinct_source_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<&'stat
         .collect()
 }
 
-/// Aggregate sweep points for `count` distinct sources, mirroring the
-/// classifier's sweep tiers: 2-4 sources is "multiple identity
+/// Count-only sweep points, for producers that report a distinct
+/// count but not which sources: 2-4 sources is "multiple identity
 /// sources" (+10), 5+ is a sweep (+25). A single source scores only
-/// its own weight — one read is usually innocent.
+/// its own weight — one read is usually innocent. When the source
+/// list is known, `assess_sweep` weights it instead, so five
+/// category fields no longer score like five stable hardware IDs.
 pub fn sweep_points(count: usize) -> u32 {
     match count {
         0 | 1 => 0,
         2..=4 => 10,
         _ => 25,
     }
+}
+
+/// Look a source up by its stable id (`machine_id`, `os_release`, …).
+pub fn source_by_id(id: &str) -> Option<&'static Source> {
+    SOURCES.iter().find(|s| s.id == id)
+}
+
+/// Weighted assessment of one distinct-source sweep, shared by the
+/// install gate and `bhote classify` so the two score the same sweep
+/// the same way. Points are a quarter of the summed source weights,
+/// capped at 40: stable hardware IDs (15-25 each) dominate, category
+/// fields (5 each) barely register, and no sweep alone reaches the
+/// malicious threshold — egress, probing, or concealment must
+/// corroborate it. Fewer than two distinct sources is not a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sweep {
+    pub count: usize,
+    pub weight: u32,
+    pub stable_count: usize,
+    pub points: u32,
+}
+
+pub fn weighted_sweep_points(count: usize, weight: u32) -> u32 {
+    if count < 2 {
+        0
+    } else {
+        (weight / 4).min(40)
+    }
+}
+
+/// Assess the distinct known sources among `ids` (unknown ids are
+/// dropped here; `bhote classify` rejects them before scoring, so a
+/// typo cannot silently shed weight).
+pub fn assess_sweep<'a>(ids: impl Iterator<Item = &'a str>) -> Sweep {
+    let distinct = distinct_source_ids(ids);
+    let mut weight = 0u32;
+    let mut stable_count = 0usize;
+    for id in &distinct {
+        if let Some(source) = source_by_id(id) {
+            weight += source.weight;
+            if source.stable_id {
+                stable_count += 1;
+            }
+        }
+    }
+    Sweep {
+        count: distinct.len(),
+        weight,
+        stable_count,
+        points: weighted_sweep_points(distinct.len(), weight),
+    }
+}
+
+/// "Am I contained?" checks: container/cgroup/hypervisor/WSL probing
+/// is a purpose-mismatch signal for most declared purposes.
+pub fn is_sandbox_probe(id: &str) -> bool {
+    matches!(
+        id,
+        "container_probe" | "cgroup_probe" | "hypervisor_probe" | "wsl_probe"
+    )
+}
+
+/// Anti-analysis checks: debugger-attach, loaded-library maps, and
+/// developer-tools/inspector probing.
+pub fn is_anti_debug(id: &str) -> bool {
+    matches!(id, "anti_debug" | "proc_maps" | "devtools_probe")
 }
 
 #[cfg(test)]
@@ -216,6 +284,43 @@ mod tests {
         assert_eq!(sweep_points(4), 10);
         assert_eq!(sweep_points(5), 25);
         assert_eq!(sweep_points(42), 25);
+    }
+
+    #[test]
+    fn weighted_sweep_stable_ids_outweigh_category_fields() {
+        // Distro + locale: two category fields, near-zero sweep points.
+        let category = assess_sweep(["os_release", "locale_env"].into_iter());
+        assert_eq!(category.count, 2);
+        assert_eq!(category.weight, 10);
+        assert_eq!(category.stable_count, 0);
+        assert!(category.points <= 2, "{category:?}");
+        // Five category fields still score far below five stable IDs,
+        // where the count-only tiers would call both +25.
+        let five_category = assess_sweep(
+            ["os_release", "locale_env", "cpuinfo", "meminfo", "hostname"].into_iter(),
+        );
+        let five_stable = assess_sweep(
+            ["machine_id", "dmi", "tpm", "gpu_uuid", "mac_address"].into_iter(),
+        );
+        assert_eq!(five_category.count, five_stable.count);
+        assert!(five_category.points < 10, "{five_category:?}");
+        assert!(five_stable.points >= 25, "{five_stable:?}");
+        assert_eq!(five_stable.stable_count, 5);
+        // One source is not a sweep, however stable; repeats and
+        // unknown ids do not inflate the assessment.
+        assert_eq!(assess_sweep(["machine_id"].into_iter()).points, 0);
+        let dup = assess_sweep(["machine_id", "machine_id", "nope"].into_iter());
+        assert_eq!(dup.count, 1);
+        // The 12-source fixture weight (200) caps at 40 points: a
+        // sweep alone never reaches malicious (>= 70).
+        assert_eq!(weighted_sweep_points(12, 200), 40);
+        assert_eq!(weighted_sweep_points(42, 10_000), 40);
+        assert!(is_sandbox_probe("container_probe"));
+        assert!(is_sandbox_probe("hypervisor_probe"));
+        assert!(!is_sandbox_probe("machine_id"));
+        assert!(is_anti_debug("anti_debug"));
+        assert!(is_anti_debug("proc_maps"));
+        assert!(!is_anti_debug("os_release"));
     }
 
     #[test]

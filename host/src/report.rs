@@ -63,8 +63,9 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 /// Fingerprint sweep summary from a scanner/gate report, when the
-/// producer emitted one: `(count, sources)`. Absent on older reports.
-fn fingerprint_sweep(val: &Value) -> Option<(u64, Vec<String>)> {
+/// producer emitted one: `(count, sources, weight)`. Weight is
+/// absent on older reports.
+fn fingerprint_sweep(val: &Value) -> Option<(u64, Vec<String>, Option<u64>)> {
     let count = val.get("fingerprint_sweep_count")?.as_u64()?;
     let sources = val
         .get("fingerprint_sources")
@@ -75,7 +76,8 @@ fn fingerprint_sweep(val: &Value) -> Option<(u64, Vec<String>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Some((count, sources))
+    let weight = val.get("fingerprint_sweep_weight").and_then(Value::as_u64);
+    Some((count, sources, weight))
 }
 
 pub fn render_text(val: &Value) -> String {
@@ -83,13 +85,14 @@ pub fn render_text(val: &Value) -> String {
     let list = findings(val);
     let status = if ok { "PASS" } else { "FAIL" };
     let mut out = format!("bhote report: {status} ({} findings)\n", list.len());
-    if let Some((count, sources)) = fingerprint_sweep(val)
+    if let Some((count, sources, weight)) = fingerprint_sweep(val)
         && count > 0
     {
         out.push_str(&format!(
-            "  fingerprint sweep: {count} distinct source{} ({})\n",
+            "  fingerprint sweep: {count} distinct source{} ({}{})\n",
             if count == 1 { "" } else { "s" },
-            sources.join(", ")
+            sources.join(", "),
+            weight.map(|w| format!(", weight {w}")).unwrap_or_default()
         ));
     }
     for f in list {
@@ -254,11 +257,15 @@ pub fn render_sarif(val: &Value) -> String {
     // Per-source findings already become SARIF rules above; the sweep
     // summary rides as run properties so code-scanning consumers see
     // the distinct-source count without recounting findings.
-    if let Some((count, sources)) = fingerprint_sweep(val) {
-        run["properties"] = json!({
+    if let Some((count, sources, weight)) = fingerprint_sweep(val) {
+        let mut properties = json!({
             "fingerprint_sweep_count": count,
             "fingerprint_sources": sources
         });
+        if let Some(weight) = weight {
+            properties["fingerprint_sweep_weight"] = json!(weight);
+        }
+        run["properties"] = properties;
     }
     let doc = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -404,6 +411,7 @@ mod tests {
             "ok": false,
             "fingerprint_sweep_count": 2,
             "fingerprint_sources": ["machine_id", "display_edid"],
+            "fingerprint_sweep_weight": 45,
             "findings": [
                 {"severity": "high", "kind": "fingerprint_machine_id", "path": "a.js", "evidence": "machine ID"},
                 {"severity": "high", "kind": "fingerprint_display_edid", "path": "a.js", "evidence": "EDID"}
@@ -413,9 +421,10 @@ mod tests {
         let run = &doc["runs"][0];
         assert_eq!(run["properties"]["fingerprint_sweep_count"], 2);
         assert_eq!(run["properties"]["fingerprint_sources"][1], "display_edid");
+        assert_eq!(run["properties"]["fingerprint_sweep_weight"], 45);
         assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 2);
         let text = render_text(&val);
-        assert!(text.contains("fingerprint sweep: 2 distinct sources (machine_id, display_edid)"), "{text}");
+        assert!(text.contains("fingerprint sweep: 2 distinct sources (machine_id, display_edid, weight 45)"), "{text}");
         // Older reports without the fields render unchanged.
         let bare = json!({"ok": true, "findings": []});
         let doc: Value = serde_json::from_str(&render_sarif(&bare)).unwrap();
