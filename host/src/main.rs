@@ -7,6 +7,7 @@ mod profile_diff;
 mod doctor;
 mod quarantine;
 mod report;
+mod session;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -14,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -154,6 +156,10 @@ enum Cmd {
         /// /etc/systemd/system, /usr/lib/systemd/system, /lib/systemd/system).
         #[arg(long)]
         systemd_dir: Vec<PathBuf>,
+    /// Run a sandboxed command while recording a hash-chained provenance ledger.
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -181,6 +187,65 @@ enum Cmd {
         /// Fail with exit code 1 when the report is not ok (CI/install gate).
         #[arg(long)]
         strict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Run a command under a sandbox profile and append start/exit records.
+    Run {
+        /// Path to a bhote.zandbox_profile.v1 JSON file.
+        #[arg(long)]
+        profile: PathBuf,
+        /// Append-only NDJSON session ledger path.
+        #[arg(long)]
+        ledger: PathBuf,
+        /// Optional SHA-256 hex digest pinned for the target executable.
+        #[arg(long)]
+        verify_sha256: Option<String>,
+        /// Pass through an environment variable from the caller (repeatable).
+        #[arg(long)]
+        allow_env: Vec<String>,
+        /// Add a read-write Landlock directory (repeatable).
+        #[arg(long)]
+        allow_rw: Vec<PathBuf>,
+        /// Add a read-only Landlock path and disable readonly_root("/") (repeatable).
+        #[arg(long)]
+        allow_ro: Vec<PathBuf>,
+        /// Delegated cgroup v2 parent directory (or set BHOTE_CGROUP_PARENT).
+        #[arg(long)]
+        cgroup_parent: Option<PathBuf>,
+        /// Wall-clock leash: kill the child after this many ms (exit 124).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Explicit opt-out: keep host network namespace instead of net_ns.
+        #[arg(long)]
+        no_net_ns: bool,
+        /// Non-strict mode: allow kernel features missing on this host.
+        #[arg(long)]
+        best_effort: bool,
+        /// Target program and arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Verify the ledger hash chain and session pairing (exit 1 on tamper).
+    Verify {
+        /// Path to the NDJSON ledger.
+        ledger: PathBuf,
+        /// Pin the expected last entry hash (detects truncation).
+        #[arg(long)]
+        expect_head: Option<String>,
+        /// Emit machine-readable JSON (bhote.session_verify.v1).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize sessions recorded in a ledger.
+    List {
+        /// Path to the NDJSON ledger.
+        ledger: PathBuf,
+        /// Emit machine-readable JSON rows.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -496,8 +561,23 @@ fn cmd_run(
         best_effort,
     )?;
 
-    let cmd = zandbox::Command::new(&exe, zprofile).args(&command[1..]);
+    let outcome = spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms)?;
+    Ok(ExitCode::from(outcome.code))
+}
 
+struct SandboxOutcome {
+    code: u8,
+    signal: Option<i32>,
+    timed_out: bool,
+}
+
+fn spawn_sandbox(
+    exe: &Path,
+    zprofile: Profile,
+    args: &[String],
+    timeout_ms: Option<u64>,
+) -> Result<SandboxOutcome> {
+    let cmd = zandbox::Command::new(exe, zprofile).args(args);
     let status = if let Some(limit_ms) = timeout_ms {
         let mut child = cmd
             .spawn()
@@ -518,7 +598,11 @@ fn cmd_run(
                     "evidence": format!("killed after {limit_ms}ms wall-clock leash"),
                 });
                 eprintln!("{}", serde_json::to_string(&finding)?);
-                return Ok(ExitCode::from(124));
+                return Ok(SandboxOutcome {
+                    code: 124,
+                    signal: Some(9),
+                    timed_out: true,
+                });
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -526,9 +610,138 @@ fn cmd_run(
         cmd.status()
             .map_err(|e| anyhow::anyhow!("zandbox failed closed for {}: {e}", exe.display()))?
     };
-
+    let signal = status.signal();
     let code = status.code().unwrap_or(1);
-    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+    Ok(SandboxOutcome {
+        code: code.clamp(0, 255) as u8,
+        signal,
+        timed_out: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_session_run(
+    profile: PathBuf,
+    ledger: PathBuf,
+    verify_sha256: Option<String>,
+    allow_env: Vec<String>,
+    allow_rw: Vec<PathBuf>,
+    allow_ro: Vec<PathBuf>,
+    cgroup_parent: Option<PathBuf>,
+    timeout_ms: Option<u64>,
+    no_net_ns: bool,
+    best_effort: bool,
+    command: Vec<String>,
+) -> Result<ExitCode> {
+    let spec = load_profile_spec(&profile)?;
+    let exe = resolve_executable(&command[0])?;
+    let exe_sha256 = sha256_file(&exe)?;
+    if let Some(expected) = verify_sha256 {
+        if !exe_sha256.eq_ignore_ascii_case(expected.trim()) {
+            bail!(
+                "binary integrity check failed for {}: expected {}, got {}",
+                exe.display(),
+                expected.trim(),
+                exe_sha256
+            );
+        }
+    }
+    let profile_sha256 = sha256_file(&profile)?;
+    let meta = session::StartMeta {
+        command: command.clone(),
+        exe: exe.clone(),
+        exe_sha256,
+        profile_path: profile.clone(),
+        profile_target: spec.target.clone(),
+        profile_sha256,
+    };
+    let recorder = session::Session::start(&ledger, &meta)?;
+    let zprofile = match build_zandbox_profile(
+        &spec,
+        &allow_env,
+        &allow_rw,
+        &allow_ro,
+        cgroup_parent.as_deref(),
+        no_net_ns,
+        best_effort,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = recorder.finish(&session::Outcome::failed(format!("{e:#}")));
+            return Err(e);
+        }
+    };
+    match spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms) {
+        Ok(outcome) => {
+            recorder.finish(&session::Outcome::exited(
+                outcome.code as i32,
+                outcome.signal,
+                outcome.timed_out,
+            ))?;
+            Ok(ExitCode::from(outcome.code))
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = recorder.finish(&session::Outcome::failed(msg));
+            Err(e)
+        }
+    }
+}
+
+fn cmd_session(cmd: SessionCmd) -> Result<ExitCode> {
+    match cmd {
+        SessionCmd::Run {
+            profile,
+            ledger,
+            verify_sha256,
+            allow_env,
+            allow_rw,
+            allow_ro,
+            cgroup_parent,
+            timeout_ms,
+            no_net_ns,
+            best_effort,
+            command,
+        } => cmd_session_run(
+            profile,
+            ledger,
+            verify_sha256,
+            allow_env,
+            allow_rw,
+            allow_ro,
+            cgroup_parent,
+            timeout_ms,
+            no_net_ns,
+            best_effort,
+            command,
+        ),
+        SessionCmd::Verify {
+            ledger,
+            expect_head,
+            json,
+        } => {
+            let report = session::verify_ledger(&ledger, expect_head.as_deref())?;
+            if json {
+                println!("{}", session::verify_to_json(&report));
+            } else {
+                print!("{}", session::render_verify(&report));
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        SessionCmd::List { ledger, json } => {
+            let rows = session::list_ledger(&ledger)?;
+            if json {
+                println!("{}", session::rows_to_json(&rows));
+            } else {
+                print!("{}", session::render_list(&rows));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,6 +1094,7 @@ fn main() -> ExitCode {
             strict,
             systemd_dir,
         } => cmd_doctor(json, strict, systemd_dir),
+        Cmd::Session { cmd } => cmd_session(cmd),
         Cmd::Report {
             input,
             format,
