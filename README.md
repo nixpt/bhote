@@ -18,6 +18,74 @@ Named after the **Bhote Kukur** ([Himalayan Sheepdog](https://en.wikipedia.org/w
 
 It works for **any** target app, package, binary bundle, or git diff — not just one desktop app.
 
+**Current release: v0.19.1.**
+
+## Platform
+
+**Linux only.** bhote is built on Linux kernel primitives — Landlock,
+seccomp, namespaces, cgroups v2, inotify, systemd — and there are no
+Windows or macOS builds. If you need bhote on another platform, a port
+is welcome: open a PR.
+
+## Install
+
+```bash
+# Host binary (Rust; zandbox >= 0.2.0 enforced)
+cargo build --release --manifest-path host/Cargo.toml
+install -m755 host/target/release/bhote ~/.local/bin/bhote
+
+# Optional YARA-X bridge
+cargo build --release --manifest-path host/Cargo.toml --features yara
+
+# Capsules: fetch locked deps, then verify manifest/capabilities
+crush-pkg check --message-format json
+```
+
+Test bootstrap (fresh machine): put `crush-run` (Crush >= 0.15.5 for the
+full capsule suite; the diff-audit gate also runs on 0.13.0) on `PATH`
+or set `CRUSH_RUN=/path/to/crush-run`, run `crush-pkg check` once so
+locked dependencies land in `~/.cache/crush-pkg`, then `./test.sh`.
+Host tests: `cargo test --manifest-path host/Cargo.toml`.
+
+## Command table (`bhote-host`)
+
+| Command | Purpose |
+|---|---|
+| `run` | Run a command inside a strict zandbox profile (fail-closed, timeout leash) |
+| `wrap` / `verify` | SHA-256-pinned PATH shims; verify and `--disarm` tampered shims |
+| `quarantine` / `restore` | Reversible 0o000 vault with SHA-256 manifest |
+| `profile-diff` | Gate profile changes: report anything widened (`--strict` exits 1) |
+| `doctor` | Host prerequisite + systemd unit diagnostics |
+| `session run\|verify\|list` | Hash-chained session provenance ledger |
+| `archive` | Non-extracting tar/tar.gz/zip scanner |
+| `keygen` / `sign-manifest` / `verify-manifest` | Ed25519 manifest signing |
+| `inspect` | ELF/PE/Mach-O imports, sections, symbols (object crate) |
+| `trap plant\|check\|remove` | Canary honeypot decoys |
+| `egress-proxy` | CONNECT proxy, allowlist only (see docs/EGRESS.md) |
+| `heartbeat` | NDJSON heartbeat, `--watch`, dead-man `--check-stale` |
+| `classify` | Access-event genuine/suspicious/malicious classifier |
+| `pack` | Many dogs, shared bus, quorum alarm |
+| `delete-guard watch\|status` | Mass-delete burst guard |
+| `gate` | Pre-install artifact gate: allow/warn/block |
+| `report` | text/csv/html/svg/SARIF 2.1.0 reports, signed exceptions |
+| `exceptions keygen\|sign\|verify` | Signed, expiring finding exceptions |
+| `scan-injection` | Agent-content injection scanner |
+| `scan-destructive` | Destructive command/code scanner |
+| `safe-exec` | Scan then exec; exit 99 when blocked |
+| `snapshot-baseline` | Age out stale ungoverned snapper snapshots |
+| `scan-yara` | YARA-X rules scan (optional `yara` feature) |
+
+Capsule entrypoints (`scan`, `diff-audit`, `profile_emit`, `report`) are
+listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies).
+
+## Docs
+
+- [docs/DESIGN.md](docs/DESIGN.md) — threat model and design
+- [docs/EGRESS.md](docs/EGRESS.md) — egress allowlist and proxy
+- [docs/INSTALL-GATE.md](docs/INSTALL-GATE.md) — `bhote gate`
+- [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md) — systemd privilege split
+- [docs/REGISTRY.md](docs/REGISTRY.md) — behavior registry design
+
 ## Architecture & Integration Seams
 
 <p align="center">
@@ -334,7 +402,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: nixpt/bhote@v0.2.0
+      - uses: nixpt/bhote@v0.19.1
         # strict: "true" is the default (exit 1 on high/critical findings);
         # base-ref defaults to the PR base SHA.
 ```
