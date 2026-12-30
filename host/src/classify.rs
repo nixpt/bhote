@@ -13,6 +13,16 @@
 //! combinations, purpose mismatch, and egress-after-sweep
 //! correlation. Thresholds are unchanged; every new event field is
 //! optional, so pre-Wave-4 producers keep scoring as before.
+//!
+//! Wave 7 adds the web half (`docs/WEB-FINGERPRINT.md`):
+//! `web_fingerprint_sources` (unioned with the Linux list for sweep
+//! scoring, so a combined sweep outscores either half alone),
+//! `cloaked_egress` (first-party subdomain CNAMEing to a third
+//! party), `beacon_params` (query-parameter count on a beacon-style
+//! request), and `pre_login_telemetry` (telemetry sent before any
+//! auth/session exists). Each scores modestly alone — a single
+//! canvas readback is not malicious — and correlates: cloaked +
+//! pre-login + sweep is the shape that matters.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -61,6 +71,27 @@ pub struct AccessEvent {
     /// when the source list itself is absent.
     #[serde(default)]
     pub fingerprint_sweep_weight: u32,
+    /// Distinct Wave 7 web source ids (`web_canvas`, `web_webgl`, …)
+    /// this process/artifact referenced. Unioned with
+    /// `fingerprint_sources` for sweep scoring; validated to be web
+    /// ids so a producer cannot split one sweep across fields to
+    /// shed weight, or park a Linux id in the wrong field.
+    #[serde(default)]
+    pub web_fingerprint_sources: Vec<String>,
+    /// Egress went to a first-party-looking subdomain whose CNAME
+    /// chain ends under a different registrable domain (see
+    /// `web_fingerprint::assess_cloaking`).
+    #[serde(default)]
+    pub cloaked_egress: bool,
+    /// Query-parameter count on a beacon-style request (pixel /
+    /// `sendBeacon` / keepalive fetch), as counted by
+    /// `web_fingerprint::analyze_beacon_url`. Zero = no beacon seen.
+    #[serde(default)]
+    pub beacon_params: u32,
+    /// Telemetry was sent before any auth/session existed: identity
+    /// collection the user never signed up for, by construction.
+    #[serde(default)]
+    pub pre_login_telemetry: bool,
     /// Explicit probing signals; also derived from
     /// `fingerprint_sources` and from `resource` when they name a
     /// probing source (container/cgroup/hypervisor, TracerPid, …).
@@ -101,6 +132,11 @@ pub struct Verdict {
     pub fingerprint_sweep_count: usize,
     pub fingerprint_sources: Vec<String>,
     pub fingerprint_sweep_weight: u32,
+    /// Wave 7 web signals the verdict scored, echoed like the sweep.
+    pub web_fingerprint_sources: Vec<String>,
+    pub cloaked_egress: bool,
+    pub beacon_params: u32,
+    pub pre_login_telemetry: bool,
     pub reasons: Vec<String>,
 }
 
@@ -110,7 +146,14 @@ pub fn validate_event(ev: &AccessEvent) -> Result<()> {
     for id in &ev.fingerprint_sources {
         if fingerprint::source_by_id(id).is_none() {
             bail!(
-                "unknown fingerprint source `{id}` (expected a Wave 1 source id like `machine_id`)"
+                "unknown fingerprint source `{id}` (expected a source id like `machine_id` or `web_canvas`)"
+            );
+        }
+    }
+    for id in &ev.web_fingerprint_sources {
+        if !fingerprint::is_web_source(id) {
+            bail!(
+                "unknown web fingerprint source `{id}` (expected a Wave 7 source id like `web_canvas`)"
             );
         }
     }
@@ -136,9 +179,21 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
     // Effective count/weight take the largest signal the producer
     // reported: if count, source list, and weight disagree, the
     // classifier scores the worst reading rather than the kindest.
-    let assessed = fingerprint::assess_sweep(ev.fingerprint_sources.iter().map(String::as_str));
-    let sources: Vec<String> =
-        fingerprint::distinct_source_ids(ev.fingerprint_sources.iter().map(String::as_str))
+    // Linux and web lists union into one sweep: splitting a sweep
+    // across the two fields must not shed weight, and a combined
+    // Linux+web sweep is stronger evidence than either half.
+    let all_ids = ev
+        .fingerprint_sources
+        .iter()
+        .chain(ev.web_fingerprint_sources.iter())
+        .map(String::as_str);
+    let assessed = fingerprint::assess_sweep(all_ids.clone());
+    let sources: Vec<String> = fingerprint::distinct_source_ids(all_ids)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let web_sources: Vec<String> =
+        fingerprint::distinct_source_ids(ev.web_fingerprint_sources.iter().map(String::as_str))
             .into_iter()
             .map(str::to_string)
             .collect();
@@ -214,6 +269,13 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
             &mut reasons,
         );
     }
+    if probing(fingerprint::is_automation_probe) {
+        add(
+            10,
+            "automation/headless probing (checking for a human-driven browser)".into(),
+            &mut reasons,
+        );
+    }
 
     // --- Sensitive resource vs declared purpose ---
     // Stable fingerprint sources (fingerprint.rs pack) plus secret
@@ -236,6 +298,10 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
         "driver/nvidia",
         "lockdown",
         "tracerpid",
+        "unmasked_renderer",
+        "sendbeacon",
+        "device_check",
+        "navigator.webdriver",
     ]
     .iter()
     .any(|s| ev.resource.to_lowercase().contains(s));
@@ -259,7 +325,13 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
     // is the same signal at artifact scale.
     if declared
         && !ev.purpose_matches_resource
-        && (sensitive || sweep_count >= 2 || sandbox_probing || anti_debug || input_activity)
+        && (sensitive
+            || sweep_count >= 2
+            || sandbox_probing
+            || anti_debug
+            || input_activity
+            || ev.cloaked_egress
+            || ev.pre_login_telemetry)
     {
         add(
             20,
@@ -292,6 +364,68 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
     }
     if ev.egress_after && ev.egress_allowlisted {
         add(-10, "egress allowlisted".into(), &mut reasons);
+    }
+
+    // --- Web egress shapes (Wave 7) ---
+    // Each is modest alone (CDN delegation looks cloaked, beacons
+    // carry legitimate analytics, pre-login telemetry can be crash
+    // reporting); the correlations are the signal. A single web
+    // source with none of these scores only via the sweep, which
+    // needs two distinct sources to score at all.
+    let web_sweep = web_sources.len() >= 2 || sweep_count >= 2;
+    if ev.cloaked_egress {
+        add(
+            15,
+            "cloaked egress: first-party subdomain CNAMEs to a third party".into(),
+            &mut reasons,
+        );
+        if web_sweep || ev.pre_login_telemetry || ev.beacon_params >= 4 {
+            add(
+                10,
+                "cloaked egress correlated with sweep/pre-login telemetry/beacon".into(),
+                &mut reasons,
+            );
+        }
+    }
+    if ev.beacon_params >= 8 {
+        add(
+            15,
+            format!(
+                "beacon request carrying {} query parameters",
+                ev.beacon_params
+            ),
+            &mut reasons,
+        );
+    } else if ev.beacon_params >= 4 {
+        add(
+            10,
+            format!(
+                "beacon request carrying {} query parameters",
+                ev.beacon_params
+            ),
+            &mut reasons,
+        );
+    }
+    if ev.beacon_params >= 4 && web_sweep {
+        add(
+            10,
+            "beacon after fingerprint sweep (correlation)".into(),
+            &mut reasons,
+        );
+    }
+    if ev.pre_login_telemetry {
+        add(
+            10,
+            "telemetry sent before any auth/session".into(),
+            &mut reasons,
+        );
+        if web_sweep || ev.cloaked_egress {
+            add(
+                10,
+                "pre-login telemetry correlated with sweep/cloaked egress".into(),
+                &mut reasons,
+            );
+        }
     }
 
     // --- Combinations that are only signals together ---
@@ -353,6 +487,10 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
         fingerprint_sweep_count: sweep_count,
         fingerprint_sources: sources,
         fingerprint_sweep_weight: sweep_weight,
+        web_fingerprint_sources: web_sources,
+        cloaked_egress: ev.cloaked_egress,
+        beacon_params: ev.beacon_params,
+        pre_login_telemetry: ev.pre_login_telemetry,
         reasons,
     }
 }
@@ -715,6 +853,91 @@ mod tests {
         ));
         assert!(
             v.reasons.iter().any(|r| r.contains("correlation")),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn web_single_source_genuine_correlated_shape_malicious() {
+        // A single canvas readback is not malicious, declared or not.
+        let v = classify(&ev(
+            r#"{"process":"chart","lineage_known":true,"web_fingerprint_sources":["web_canvas"]}"#,
+        ));
+        assert_eq!(v.classification, "genuine", "{:?}", v.reasons);
+        assert_eq!(v.score, 0, "{:?}", v.reasons);
+        assert_eq!(v.web_fingerprint_sources, ["web_canvas"]);
+        // Stable-ish web sweep + beacon + pre-login telemetry, no
+        // egress flag: suspicious on the correlations alone.
+        let v = classify(&ev(
+            r#"{"process":"page","lineage_known":true,"web_fingerprint_sources":["web_canvas","web_webgl","web_audio","web_fonts"],"beacon_params":6,"pre_login_telemetry":true}"#,
+        ));
+        assert_eq!(v.classification, "suspicious", "{:?}", v.reasons);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("beacon after")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("pre-login")),
+            "{:?}",
+            v.reasons
+        );
+        // Cloaked egress alone is modest (CDN delegation shares the
+        // shape); with unallowlisted egress it is suspicious.
+        let v = classify(&ev(
+            r#"{"process":"page","lineage_known":true,"cloaked_egress":true}"#,
+        ));
+        assert_eq!(v.classification, "genuine", "{:?}", v.reasons);
+        let v = classify(&ev(
+            r#"{"process":"page","lineage_known":true,"cloaked_egress":true,"egress_after":true}"#,
+        ));
+        assert_eq!(v.classification, "suspicious", "{:?}", v.reasons);
+        // The full shape: web sweep + automation probing + egress +
+        // cloaking + fat beacon + pre-login telemetry is malicious.
+        let v = classify(&ev(
+            r#"{"process":"page","lineage_known":true,"egress_after":true,"web_fingerprint_sources":["web_canvas","web_webgl","web_audio","web_fonts","web_automation","web_beacon"],"cloaked_egress":true,"beacon_params":12,"pre_login_telemetry":true}"#,
+        ));
+        assert_eq!(v.classification, "malicious", "{:?}", v.reasons);
+        assert!(v.score >= 70);
+        assert!(v.cloaked_egress && v.pre_login_telemetry);
+        assert_eq!(v.beacon_params, 12);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("automation/headless")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("cloaked egress correlated")),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn web_and_linux_sweeps_union_and_validate() {
+        // One Linux + one web source is a two-source sweep, not two
+        // innocent singles.
+        let v = classify(&ev(
+            r#"{"process":"app","lineage_known":true,"fingerprint_sources":["machine_id"],"web_fingerprint_sources":["web_canvas"]}"#,
+        ));
+        assert_eq!(v.fingerprint_sweep_count, 2);
+        assert_eq!(v.fingerprint_sweep_weight, 40);
+        assert!(v.fingerprint_sources.contains(&"machine_id".to_string()));
+        assert!(v.fingerprint_sources.contains(&"web_canvas".to_string()));
+        assert!(v.score >= 10, "{} {:?}", v.score, v.reasons);
+        // Wrong-field and unknown web ids are rejected loud.
+        assert!(validate_event(&ev(r#"{"web_fingerprint_sources":["machine_id"]}"#)).is_err());
+        assert!(validate_event(&ev(r#"{"web_fingerprint_sources":["web_nope"]}"#)).is_err());
+        assert!(validate_event(&ev(r#"{"web_fingerprint_sources":["web_canvas"]}"#)).is_ok());
+        // Automation probing derived from the resource name alone.
+        let v = classify(&ev(
+            r#"{"process":"page","resource":"navigator.webdriver","lineage_known":true}"#,
+        ));
+        assert!(
+            v.reasons.iter().any(|r| r.contains("automation/headless")),
             "{:?}",
             v.reasons
         );

@@ -62,7 +62,8 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `inspect` | ELF/PE/Mach-O imports, sections, symbols (object crate) |
 | `trap plant\|check\|remove` | Canary honeypot decoys |
 | `watch` | Fanotify fingerprint-read watch (root pack role, NDJSON) |
-| `egress-proxy` | CONNECT proxy, allowlist only (see docs/EGRESS.md) |
+| `egress-proxy` | CONNECT proxy, allowlist only; opt-in CNAME-cloaking check/deny (see docs/EGRESS.md, docs/WEB-FINGERPRINT.md) |
+| `web-check` | Beacon-URL shape + CNAME-cloaking check, JSON out, exit 2 when flagged (docs/WEB-FINGERPRINT.md) |
 | `heartbeat` | NDJSON heartbeat, `--watch`, dead-man `--check-stale` |
 | `classify` | Access-event genuine/suspicious/malicious classifier |
 | `pack` | Many dogs, shared bus, quorum alarm |
@@ -96,6 +97,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/RESOURCE-WATCH.md](docs/RESOURCE-WATCH.md) — resource-watch guard & checkpoint provenance
 - [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
+- [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md) — Wave 7 web fingerprint guards: browser-probe sources, beacon URLs, CNAME cloaking
 - [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow
 - [SECURITY.md](SECURITY.md) — vulnerability reporting, security invariants, and boundaries
@@ -205,7 +207,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Canary traps (`bhote trap plant|check|remove`):** honeypot decoys for bypass detection — fake `machine-id`, TPM-ish files, a poisoned `.env` token, decoy API key and cookie, plus a fake sysfs/procfs fingerprint tree (DMI product/board serials + UUID, `boot_id`, EDID, battery serial, MAC, block/LUKS UUID, GPU UUID, SecureBoot efivar, lockdown) for apps that take a sysfs/root prefix, each with a unique canary value. Nothing legitimate reads them, so any atime movement, hash drift, or disappearance raises a `canary_trap_triggered` NDJSON alarm (exit 1) even if a sandbox loophole let something through. The manifest stores hashes/metadata only, never canary values; decoy paths are traversal-validated before anything is written, `plant` refuses non-empty dirs and `remove` only deletes its own decoys (collapsing the fake tree). Real `/sys` cannot be canaried — that is `bhote watch`.
 - **Fingerprint-read watch (`bhote watch`, root pack role):** fanotify over the real fingerprint sources (`/etc/machine-id`, DMI, `boot_id`, EDID, battery serial, MAC, TPM version, LUKS UUID, GPU UUID, SecureBoot efivar, lockdown), emitting NDJSON `fingerprint_read` events with reader pid/comm/exe-basename. Fail-closed unprivileged (exit 1 + `watch_failed` NDJSON, never a silent no-watch), notify-only by default, `--permission` is an allow-all measurement spike, `--allow-pid` suppresses exact positive reader pids in notify mode only (counted in the summary; comm is spoofable and never trusted). Exit 0 quiet, 2 activity seen (including suppressed-only or overflow-only runs), 1 could not watch. Spike evaluation vs inotify, modes, and honest limits: `docs/WATCH.md`; unit: `deploy/systemd/bhote-watch.service`.
 - **Install gate (`bhote gate <artifact>`, Play Protect for Linux):** pre-install hash + scan + classify verdict (`allow`/`warn`/`block`, NDJSON, exit 0/2/1) for tarballs, AppImages, binaries, and directories; sidecar/manifest verification, optional quarantine on block. See [`docs/INSTALL-GATE.md`](docs/INSTALL-GATE.md).
-- **Fingerprint-source pack:** the Crush scanner and the install gate share one 42-source Linux pattern table (`host/src/fingerprint.rs`, mirrored in `src/scanner.crush` and parity-tested) — machine/boot IDs, DMI, TPM, GPU UUID, display EDID, battery/MAC/LUKS identifiers, EFI/ACPI, lockdown/taint, container/VM/anti-debug probing, session/locale/proxy environment, and other general identity sources, weighted with stable hardware IDs above category fields. One source alone is usually innocent; reports emit the distinct-source `fingerprint_sweep_count`, `fingerprint_sources`, and `fingerprint_sweep_weight` (the field names `bhote classify` consumes), and the gate's sweep finding and the classifier score the sweep bonus identically (the gate still adds per-source finding points on top): a quarter of the summed source weights, capped at 40, so five category fields (distro/locale/…) barely register while five stable IDs score 25+. Static strings only: constructed/obfuscated paths are invisible to this layer.
+- **Fingerprint-source pack:** the Crush scanner and the install gate share one 60-source pattern table (`host/src/fingerprint.rs`, mirrored in `src/scanner.crush` and parity-tested) — 42 Linux sources (machine/boot IDs, DMI, TPM, GPU UUID, display EDID, battery/MAC/LUKS identifiers, EFI/ACPI, lockdown/taint, container/VM/anti-debug probing, session/locale/proxy environment) plus 18 Wave 7 web sources (canvas/WebGL/audio/font rendering identity, automation/private-browsing/ad-block probing, client hints, WebRTC/speech/media-device enumeration, beacon and device-check construction, pre-login telemetry markers, screen/battery/timezone/input category fields; see [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md)), weighted with stable identifiers above probing above category fields. One source alone is usually innocent; reports emit the distinct-source `fingerprint_sweep_count`, `fingerprint_sources`, and `fingerprint_sweep_weight` (the field names `bhote classify` consumes), and the gate's sweep finding and the classifier score the sweep bonus identically (the gate still adds per-source finding points on top): a quarter of the summed source weights, capped at 40, so five category fields (distro/locale/…) barely register while five stable IDs score 25+. Static strings only: constructed/obfuscated paths are invisible to this layer.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
 ## Agent Guards (`host/` — `bhote`)
@@ -489,8 +491,13 @@ unallowlisted egress follows a sweep with stable-ID substance, so
 locale+phone-home stays suspicious, not malicious). A heavy sweep
 (weighted points >= 30) floors at suspicious however genuine the
 offsets look. Events must carry `"schema":"bhote.access_event.v1"`;
-unknown/misspelled fields and unknown fingerprint source ids are
-rejected rather than silently defaulted. `--fail-on
+Wave 7 web fields (`web_fingerprint_sources`, unioned with the Linux
+list for sweep scoring; `cloaked_egress`; `beacon_params`;
+`pre_login_telemetry`) score modestly alone and correlate — a single
+canvas readback is genuine, cloaked + pre-login + sweep is the shape
+that matters (docs/WEB-FINGERPRINT.md). Unknown/misspelled fields and
+unknown fingerprint source ids are rejected rather than silently
+defaulted. `--fail-on
 malicious|suspicious|never` controls the exit code (other values are
 rejected, never silently treated as `malicious`).
 Fixtures: `fixtures/access_{genuine,suspicious,malicious}.ndjson`

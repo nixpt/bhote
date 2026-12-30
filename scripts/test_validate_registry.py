@@ -21,7 +21,7 @@ def main():
         if r.returncode != 0:
             failures.append(f"{example} must pass: {r.stdout}{r.stderr}")
     # Fingerprint source kinds: schema enum, validator table, and the
-    # coverage audit must agree on the same 42 kinds and classes.
+    # coverage audit must agree on the same 60 kinds and classes.
     spec = importlib.util.spec_from_file_location("validate_registry", VALIDATOR)
     validator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(validator)
@@ -30,10 +30,10 @@ def main():
             ["source"]["enum"])
     if enum != list(validator.FINGERPRINT_SOURCES):
         failures.append("schema source enum != validator FINGERPRINT_SOURCES")
-    if len(enum) != 42:
-        failures.append(f"expected 42 fingerprint sources, found {len(enum)}")
+    if len(enum) != 60:
+        failures.append(f"expected 60 fingerprint sources, found {len(enum)}")
     classes = collections.Counter(validator.FINGERPRINT_SOURCES.values())
-    if classes != {"stable_id": 8, "posture_probe": 20, "category": 14}:
+    if classes != {"stable_id": 12, "posture_probe": 30, "category": 18}:
         failures.append(f"source class counts drifted: {dict(classes)}")
     # Every kind is accepted (with its canonical class, no api needed);
     # legacy api-only fingerprint_api entries still validate.
@@ -51,7 +51,7 @@ def main():
         (td / "legacy-api-only.json").write_text(json.dumps(entry))
         r = run(str(td))
         if r.returncode != 0:
-            failures.append(f"all 42 source kinds + legacy api must pass: {r.stdout}")
+            failures.append(f"all 60 source kinds + legacy api must pass: {r.stdout}")
     # Sweep example: 12 distinct sources, all canonical, no attribution
     # free text in api (validator pattern) or summary naming a vendor.
     sweep = json.loads((ROOT / "registry/examples/fingerprint-sweep.json").read_text())
@@ -71,10 +71,10 @@ def main():
     order = ["detected+denied", "detected+denied(partial)", "denied",
              "denied(partial)", "detected", "normalized", "classify-only"]
     counts = collections.Counter(r[2].strip() for r in rows)
-    if sum(counts.values()) != 42 or set(counts) - set(order):
+    if sum(counts.values()) != 60 or set(counts) - set(order):
         failures.append(f"COVERAGE.md shipped buckets invalid: {dict(counts)}")
     line = ("shipped: " + " ".join(f"{k}={counts.get(k, 0)}" for k in order)
-            + " (total 42)")
+            + " (total 60)")
     if line not in coverage:
         failures.append(f"COVERAGE.md count line drifted, expected: {line}")
     invalid = sorted((ROOT / "registry/examples/invalid").glob("*.json"))
@@ -115,7 +115,7 @@ def main():
         print("\n".join(f"FAIL {f}" for f in failures))
         return 1
     print(f"OK validate-registry: examples pass, {len(invalid)} invalid "
-          "fixtures rejected, 42 fingerprint sources in sync "
+          "fixtures rejected, 60 fingerprint sources in sync "
           "(schema/validator/coverage), directory handling clean")
     return 0
 

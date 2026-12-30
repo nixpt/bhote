@@ -1,11 +1,12 @@
 # Fingerprint coverage audit (Wave 6)
 
 Audited against shipped code, not the design estimates in
-[LINUX-GUARDS.md](LINUX-GUARDS.md). Denominator is the **42 canonical
+[LINUX-GUARDS.md](LINUX-GUARDS.md). Denominator is the **60 canonical
 fingerprint source kinds** now in the registry `fingerprint_api`
 `source` enum (`registry/schema.json`, mirrored in
-`scripts/validate-registry.py`) — the same ids as the Wave 1 pattern
-table. It is not the ~91-field capability-map estimate: several
+`scripts/validate-registry.py`) — the same ids as the Wave 1 Linux
+pattern table plus the Wave 7 web sources
+([WEB-FINGERPRINT.md](WEB-FINGERPRINT.md)). It is not the ~91-field capability-map estimate: several
 sources cover multiple fields (DMI, EDID, power_supply, session env),
 and fields with no Linux source kind are listed under honest limits
 below instead of being silently counted or dropped.
@@ -26,7 +27,7 @@ below instead of being silently counted or dropped.
 
 ## Bucket definitions
 
-One primary bucket per source, so each column sums to 42:
+One primary bucket per source, so each column sums to 60:
 
 - `detected+denied` — static pattern (scanner/gate/input-watch) and a
   runtime denial in some shipped profile shape. Denials are
@@ -49,11 +50,11 @@ One primary bucket per source, so each column sums to 42:
 ## Counts
 
 ```
-shipped: detected+denied=11 detected+denied(partial)=4 denied=0 denied(partial)=0 detected=27 normalized=0 classify-only=0 (total 42)
+shipped: detected+denied=11 detected+denied(partial)=4 denied=0 denied(partial)=0 detected=45 normalized=0 classify-only=0 (total 60)
 ```
 
-In words: shipped `main` detects all 42 of 42 sources statically and
-runtime-denies 15 of 42 at least partially in the conditional
+In words: shipped `main` detects all 60 of 60 sources statically and
+runtime-denies 15 of 60 at least partially in the conditional
 profile shapes above (11 detected+denied, 4 denied-partial via
 `env_clear`), normalizes none, and leaves none classify-only. Runtime
 denial of the remaining file-backed sources and all normalization
@@ -106,8 +107,26 @@ visibility on Wave 5.
 | `proxy_env` | category | detected+denied | env_clear profile runs; egress proxy is the sanctioned exit |
 | `gpu_driver` | category | detected | scanner+gate pattern shipped (Wave 1); no runtime mask/normalize yet |
 | `wsl_probe` | category | detected | scanner+gate pattern shipped (Wave 1); no runtime mask/normalize yet |
+| `web_canvas` | stable_id | detected | scanner+gate pattern (Wave 7); no runtime mask — browser-side source |
+| `web_webgl` | stable_id | detected | scanner+gate pattern (Wave 7); unmasked-renderer constants |
+| `web_audio` | stable_id | detected | scanner+gate pattern (Wave 7); offline-render/analyser shape |
+| `web_fonts` | stable_id | detected | scanner+gate pattern (Wave 7); font enumeration APIs |
+| `web_automation` | posture_probe | detected | scanner+gate pattern (Wave 7); classify names automation probing |
+| `web_private_browsing` | posture_probe | detected | scanner+gate pattern (Wave 7) |
+| `web_adblock` | posture_probe | detected | scanner+gate pattern (Wave 7) |
+| `web_client_hints` | posture_probe | detected | scanner+gate pattern (Wave 7); high-entropy values request |
+| `web_webrtc` | posture_probe | detected | scanner+gate pattern (Wave 7); local-address candidate probe |
+| `web_speech_voices` | posture_probe | detected | scanner+gate pattern (Wave 7); voice enumeration |
+| `web_media_devices` | posture_probe | detected | scanner+gate pattern (Wave 7); device enumeration |
+| `web_beacon` | posture_probe | detected | scanner+gate pattern (Wave 7); beacon URL shape in web-check/classify |
+| `web_device_check` | posture_probe | detected | scanner+gate pattern (Wave 7); generic endpoint markers |
+| `web_pre_login_telemetry` | posture_probe | detected | scanner+gate pattern (Wave 7); timing itself is a classify field |
+| `web_screen` | category | detected | scanner+gate pattern (Wave 7); screen/window metrics |
+| `web_battery` | category | detected | scanner+gate pattern (Wave 7); battery status API |
+| `web_timezone_language` | category | detected | scanner+gate pattern (Wave 7); Intl timezone rides locale_env |
+| `web_input_capability` | category | detected | scanner+gate pattern (Wave 7); touch/pointer capability |
 
-## Honest limits (outside the 42, no wave)
+## Honest limits (outside the 60, no wave)
 
 CPUID, `uname`/`sysinfo`/`statfs`/`getuid`/clock reads, home-directory
 age, app self-knowledge (own version/build/start time), running-

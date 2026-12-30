@@ -1,7 +1,9 @@
-//! Linux fingerprint-source pattern pack (Wave 1 of the Linux guards
-//! design): one table of general identity sources any program can read
-//! on Linux, shared by the install gate here and mirrored in
-//! `src/scanner.crush` (a parity test below keeps the two in step).
+//! Fingerprint-source pattern pack (Wave 1 Linux sources, Wave 7 web
+//! sources): one table of general identity sources any program can
+//! read on Linux or probe from web content, shared by the install
+//! gate here and mirrored in `src/scanner.crush` (a parity test below
+//! keeps the two in step). See `docs/WEB-FINGERPRINT.md` for the web
+//! half: beacon-URL analysis, CNAME-cloaking checks, and limits.
 //!
 //! Reading one source is usually innocent — a backup tool reads the
 //! machine ID, a game reads the GPU model. The signal is the *sweep*:
@@ -49,10 +51,16 @@ const fn src(
 }
 
 /// The pattern pack. Order is report order for `fingerprint_sources`:
-/// stable hardware IDs first, then posture/probing, then category
-/// fields. Needles are longest-first so evidence names the most
-/// specific match. Mirrored in `src/scanner.crush`
-/// (`fingerprint_sources_table`); keep both in step.
+/// Linux stable hardware IDs first, then posture/probing, then
+/// category fields, then the Wave 7 web sources in the same
+/// stable/probing/category grouping (appended so pre-Wave-7 report
+/// order is unchanged). Needles are longest-first so evidence names
+/// the most specific match, and specific enough to keep false
+/// positives sane: readback/enumeration APIs (`toDataURL`,
+/// `enumerateDevices`, unmasked-renderer constants), not generic
+/// rendering calls a game or editor makes. Mirrored in
+/// `src/scanner.crush` (`fingerprint_sources_table`), the registry
+/// `source` enum, and `docs/COVERAGE.md`; keep all of them in step.
 #[rustfmt::skip]
 pub const SOURCES: &[Source] = &[
     src("machine_id", "high", 25, true, "machine ID", &["/etc/machine-id", "dbus/machine-id"]),
@@ -97,6 +105,28 @@ pub const SOURCES: &[Source] = &[
     src("proxy_env", "low", 5, false, "proxy environment", &["https_proxy", "http_proxy", "all_proxy"]),
     src("gpu_driver", "low", 5, false, "GPU driver version", &["module/nvidia/version"]),
     src("wsl_probe", "low", 5, false, "WSL environment probe", &["binfmt_misc/wsl", "wslinterop"]),
+    // Wave 7 web sources. `stable_id` here means stable-ish across
+    // visits on the same device/browser profile (canvas/WebGL/audio/
+    // font rendering), weighted like a mid Linux stable ID, below
+    // hardware serials. Probing and category fields follow.
+    src("web_canvas", "medium", 15, true, "canvas rendering readback", &["todataurl", "converttoblob"]),
+    src("web_webgl", "medium", 15, true, "WebGL renderer identity", &["unmasked_renderer", "unmasked_vendor", "webgl_debug_renderer_info", "experimental-webgl", "webglrenderingcontext", "getparameter("]),
+    src("web_audio", "medium", 15, true, "audio rendering fingerprint", &["offlineaudiocontext", "createanalyser", "analysernode", "dynamicscompressor"]),
+    src("web_fonts", "medium", 15, true, "installed-font enumeration", &["querylocalfonts", "document.fonts.check", "document.fonts"]),
+    src("web_automation", "medium", 10, false, "automation/headless probing", &["navigator.webdriver", "__webdriver", "domautomation", "navigator.plugins", "navigator.mimetypes", "hardwareconcurrency", "devicememory", "headless"]),
+    src("web_private_browsing", "medium", 10, false, "private-browsing probe", &["requestfilesystem", "privatebrowsing", "incognito"]),
+    src("web_adblock", "medium", 10, false, "ad-blocker probe", &["adblockdetector", "adblock", "canrunads"]),
+    src("web_client_hints", "medium", 10, false, "high-entropy client hints", &["gethighentropyvalues", "navigator.useragentdata", "useragentdata", "sec-ch-ua"]),
+    src("web_webrtc", "medium", 10, false, "WebRTC local-address probe", &["rtcpeerconnection", "icecandidate", "srflx"]),
+    src("web_speech_voices", "medium", 10, false, "speech-voice enumeration", &["speechsynthesis.getvoices", "getvoices("]),
+    src("web_media_devices", "medium", 10, false, "media-device enumeration", &["enumeratedevices", "navigator.mediadevices"]),
+    src("web_beacon", "medium", 10, false, "tracking-beacon construction", &["navigator.sendbeacon", "sendbeacon(", "trackingpixel", "tracking-pixel", "pixel.gif", "1x1.gif", "1x1.png", "keepalive:true", "keepalive: true"]),
+    src("web_device_check", "medium", 10, false, "device-check endpoint", &["device_fingerprint", "browser_fingerprint", "device_check", "device-check", "fingerprint_id", "visitor_id", "visitorid", "/fingerprint?", "/fingerprint/"]),
+    src("web_pre_login_telemetry", "medium", 10, false, "pre-login telemetry marker", &["unauthenticated_telemetry", "anonymous_telemetry", "pre_login", "prelogin", "pre_session", "presession", "before_login", "pre-auth", "preauth"]),
+    src("web_screen", "low", 5, false, "screen/window metrics", &["screen.availwidth", "screen.availheight", "screen.colordepth", "screen.pixeldepth", "devicepixelratio"]),
+    src("web_battery", "low", 5, false, "battery status", &["navigator.getbattery", "getbattery("]),
+    src("web_timezone_language", "low", 5, false, "timezone/language", &["navigator.languages", "navigator.language", "gettimezoneoffset"]),
+    src("web_input_capability", "low", 5, false, "touch/pointer capability", &["maxtouchpoints", "any-pointer", "pointer: coarse"]),
 ];
 
 /// A single source matched in one text, with the needle that matched.
@@ -210,6 +240,19 @@ pub fn is_anti_debug(id: &str) -> bool {
     matches!(id, "anti_debug" | "proc_maps" | "devtools_probe")
 }
 
+/// Wave 7 web sources (`web_canvas`, `web_beacon`, …). The classifier
+/// accepts these in its dedicated `web_fingerprint_sources` field and
+/// unions them with the Linux list for sweep scoring.
+pub fn is_web_source(id: &str) -> bool {
+    id.starts_with("web_") && source_by_id(id).is_some()
+}
+
+/// Automation/headless probing: checking whether a human-driven
+/// browser is present is a purpose-mismatch signal for most content.
+pub fn is_automation_probe(id: &str) -> bool {
+    id == "web_automation"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +364,69 @@ mod tests {
         assert!(is_anti_debug("anti_debug"));
         assert!(is_anti_debug("proc_maps"));
         assert!(!is_anti_debug("os_release"));
+    }
+
+    #[test]
+    fn web_fixture_counts_distinct_web_sources() {
+        // The shared synthetic web bundle: exactly 10 distinct web
+        // sources, no Linux sources. Same fixture test.sh scans with
+        // the Crush scanner; both must report sweep = 10, weight 110.
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/web_fingerprint_bundle/probe.js"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let hits = scan_text(&text);
+        let ids = distinct_source_ids(hits.iter().map(|h| h.source.id));
+        let expected = [
+            "web_canvas",
+            "web_webgl",
+            "web_audio",
+            "web_fonts",
+            "web_automation",
+            "web_beacon",
+            "web_device_check",
+            "web_pre_login_telemetry",
+            "web_screen",
+            "web_timezone_language",
+        ];
+        assert_eq!(ids, expected, "sources: {ids:?}");
+        assert!(ids.iter().all(|id| is_web_source(id)));
+        let sweep = assess_sweep(ids.into_iter());
+        assert_eq!(sweep.weight, 110);
+        assert_eq!(sweep.stable_count, 4);
+        // One web source alone is not a sweep, however stable-ish:
+        // a lone canvas readback scores no sweep points.
+        let single = scan_text("const url = canvas.toDataURL();");
+        assert_eq!(single.len(), 1);
+        assert_eq!(assess_sweep(["web_canvas"].into_iter()).points, 0);
+        // Generic rendering calls do not trip the web pack.
+        assert!(
+            scan_text("ctx.fillText('hi', 0, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);").is_empty()
+        );
+        assert!(is_automation_probe("web_automation"));
+        assert!(!is_automation_probe("web_canvas"));
+        assert!(!is_web_source("machine_id"));
+        assert!(!is_web_source("web_nope"));
+        assert_eq!(SOURCES.len(), 60);
+        assert_eq!(SOURCES.iter().filter(|s| is_web_source(s.id)).count(), 18);
+    }
+
+    #[test]
+    fn registry_schema_enum_mirrors_this_table() {
+        // registry/schema.json `source` enum carries the same ids in
+        // the same order (scripts/test_validate_registry.py pins the
+        // validator and coverage table to it too).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../registry/schema.json");
+        let schema = std::fs::read_to_string(path).unwrap();
+        let mut pos = 0;
+        for s in SOURCES {
+            let needle = format!("\"{}\"", s.id);
+            let found = schema[pos..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("registry/schema.json missing {}", s.id));
+            pos += found + needle.len();
+        }
     }
 
     #[test]

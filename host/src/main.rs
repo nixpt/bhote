@@ -34,6 +34,7 @@ mod input_watch;
 mod resource_watch;
 mod checkpoint;
 mod fingerprint_mask;
+mod web_fingerprint;
 mod watch;
 mod ported;
 
@@ -304,6 +305,41 @@ enum Cmd {
         /// Exit after handling this many connections (tests / one-shot gates).
         #[arg(long)]
         max_connections: Option<u64>,
+        /// Check allowlisted hosts for CNAME cloaking (first-party
+        /// subdomain CNAMEing to a third party); log
+        /// `cloaking_suspected` NDJSON, still tunnel. Fail-soft on
+        /// DNS errors. See docs/WEB-FINGERPRINT.md.
+        #[arg(long)]
+        cloaking_check: bool,
+        /// Like --cloaking-check, but refuse cloaked hosts (403).
+        /// Legitimate CDN delegation has the same DNS shape; opt in
+        /// only where allowlisted subdomains are first-party served.
+        #[arg(long)]
+        deny_cloaked: bool,
+        /// DNS resolver address (IP[:port]) for CNAME queries
+        /// (default: first nameserver in /etc/resolv.conf).
+        #[arg(long)]
+        dns_resolver: Option<String>,
+    },
+    /// Check a URL for beacon shape and/or a host for CNAME cloaking
+    /// (docs/WEB-FINGERPRINT.md). Prints JSON; exit 2 when flagged,
+    /// 0 when not, 1 on error. URL analysis is offline; host checking
+    /// queries DNS unless --cname supplies the chain.
+    WebCheck {
+        /// URL to analyze for beacon shape (pixel/beacon path, many
+        /// or encoded query parameters). Never fetched.
+        #[arg(long)]
+        url: Option<String>,
+        /// Hostname to check for CNAME cloaking.
+        #[arg(long)]
+        host: Option<String>,
+        /// CNAME target in the chain (repeatable, immediate first).
+        /// When given, no DNS query is made.
+        #[arg(long)]
+        cname: Vec<String>,
+        /// DNS resolver address (IP[:port]) when querying the chain.
+        #[arg(long)]
+        dns_resolver: Option<String>,
     },
     /// Emit NDJSON heartbeat (one-shot or --watch); --check-stale is dead-man check.
     Heartbeat {
@@ -1327,6 +1363,82 @@ fn render_shim(
     args.push(sh_quote(&target_path.to_string_lossy()));
     args.push("\"$@\"".to_string());
     format!("#!/bin/sh\n{SHIM_MARKER}\nexec {}\n", args.join(" "))
+}
+
+/// Parse `--dns-resolver IP[:port]` (bare IP means port 53).
+fn parse_dns_resolver(raw: Option<&str>) -> Result<Option<std::net::SocketAddr>> {
+    match raw {
+        None => Ok(None),
+        Some(text) => {
+            if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
+                return Ok(Some(addr));
+            }
+            let ip: std::net::IpAddr = text
+                .parse()
+                .with_context(|| format!("invalid --dns-resolver `{text}` (expected IP[:port])"))?;
+            Ok(Some(std::net::SocketAddr::new(ip, 53)))
+        }
+    }
+}
+
+/// `bhote web-check`: beacon-shape analysis of a URL (offline) and/or
+/// CNAME-cloaking assessment of a host (chain supplied via `--cname`,
+/// or queried from DNS). JSON out; exit 2 when either check flags.
+fn cmd_web_check(
+    url: Option<String>,
+    host: Option<String>,
+    cname: Vec<String>,
+    dns_resolver: Option<String>,
+) -> Result<ExitCode> {
+    if url.is_none() && host.is_none() {
+        bail!("web-check requires --url and/or --host");
+    }
+    if !cname.is_empty() && host.is_none() {
+        bail!("--cname requires --host");
+    }
+    let mut flagged = false;
+    let mut out = serde_json::json!({"kind": "web_check"});
+    if let Some(url) = &url {
+        let analysis = web_fingerprint::analyze_beacon_url(url);
+        flagged |= analysis.beacon_like;
+        out["beacon"] = serde_json::json!({
+            "url": url,
+            "beacon_like": analysis.beacon_like,
+            "pixel_like_path": analysis.pixel_like_path,
+            "param_count": analysis.param_count,
+            "encoded_params": analysis.encoded_params,
+            "longest_value_len": analysis.longest_value_len,
+            "reasons": analysis.reasons,
+        });
+    }
+    if let Some(host) = &host {
+        let chain = if !cname.is_empty() {
+            cname
+        } else {
+            let resolver = parse_dns_resolver(dns_resolver.as_deref())?
+                .or_else(web_fingerprint::system_resolver)
+                .context("no DNS resolver configured or in /etc/resolv.conf")?;
+            web_fingerprint::query_cname_chain(host, resolver)
+                .with_context(|| format!("query CNAME chain for {host}"))?
+        };
+        let assessment = web_fingerprint::assess_cloaking(host, &chain);
+        flagged |= assessment.cloaked;
+        out["cloaking"] = serde_json::json!({
+            "host": assessment.host,
+            "cloaked": assessment.cloaked,
+            "cname_chain": assessment.chain,
+            "host_registrable": assessment.host_registrable,
+            "final_target": assessment.final_target,
+            "final_registrable": assessment.final_registrable,
+            "reason": assessment.reason,
+        });
+    }
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(if flagged {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2614,9 +2726,30 @@ fn main() -> ExitCode {
             allow,
             listen,
             max_connections,
-        } => egress::parse_allowlist(&allow)
-            .and_then(|parsed| egress::serve_proxy(&listen, parsed, max_connections))
-            .map(|_| ExitCode::SUCCESS),
+            cloaking_check,
+            deny_cloaked,
+            dns_resolver,
+        } => parse_dns_resolver(dns_resolver.as_deref()).and_then(|resolver| {
+            egress::parse_allowlist(&allow).and_then(|parsed| {
+                egress::serve_proxy_with_options(
+                    &listen,
+                    parsed,
+                    max_connections,
+                    egress::CloakingOptions {
+                        check: cloaking_check,
+                        deny_cloaked,
+                        resolver,
+                    },
+                )
+            })
+        })
+        .map(|_| ExitCode::SUCCESS),
+        Cmd::WebCheck {
+            url,
+            host,
+            cname,
+            dns_resolver,
+        } => cmd_web_check(url, host, cname, dns_resolver),
         Cmd::Heartbeat { watch, interval, count, trap_dir, scan_dir, out, check_stale, max_age } => {
             heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
         }

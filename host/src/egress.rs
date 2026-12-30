@@ -14,6 +14,25 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::thread;
 use std::time::Duration;
 
+use crate::web_fingerprint;
+
+/// Optional CNAME-cloaking guard for the CONNECT proxy (Wave 7).
+/// Off by default: an allowlisted first-party-looking subdomain can
+/// CNAME to a third party, defeating the allowlist's intent, but the
+/// same shape is legitimate CDN delegation, so checking only logs
+/// (`cloaking_suspected` NDJSON) unless `deny_cloaked` is set.
+/// Lookup failures are fail-soft (logged, connection proceeds): DNS
+/// trouble must not become an outage, and "unknown" is never
+/// reported as "clean". See `docs/WEB-FINGERPRINT.md`.
+#[derive(Debug, Clone, Default)]
+pub struct CloakingOptions {
+    pub check: bool,
+    pub deny_cloaked: bool,
+    /// Resolver for CNAME queries; `None` = first nameserver in
+    /// `/etc/resolv.conf`.
+    pub resolver: Option<SocketAddr>,
+}
+
 /// One allowlist entry: exact host or `*.domain` wildcard, optional port.
 /// A missing port means 443 (the CONNECT/TLS case this exists for).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,8 +223,19 @@ fn read_header_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Vec
     Ok(buf)
 }
 
-/// Handle one CONNECT request. Returns after the tunnel closes.
+/// Handle one CONNECT request with default options. Test entry
+/// point; production serving goes through `handle_connect_with_options`.
+#[cfg(test)]
 pub fn handle_connect(client: TcpStream, allow: &[AllowEntry]) -> Result<()> {
+    handle_connect_with_options(client, allow, &CloakingOptions::default())
+}
+
+pub fn handle_connect_with_options(
+    client: TcpStream,
+    allow: &[AllowEntry],
+    cloaking: &CloakingOptions,
+) -> Result<()> {
+    let cloaking = cloaking.clone();
     handle_connect_resolving(
         client,
         allow,
@@ -216,16 +246,27 @@ pub fn handle_connect(client: TcpStream, allow: &[AllowEntry]) -> Result<()> {
                 .collect())
         },
         false,
+        &cloaking,
+        |host, opts| {
+            let resolver = opts
+                .resolver
+                .or_else(web_fingerprint::system_resolver)
+                .context("no DNS resolver configured or in /etc/resolv.conf")?;
+            web_fingerprint::query_cname_chain(host, resolver)
+        },
     )
 }
 
 /// `allow_non_global` exists only so tests can tunnel to a loopback echo
-/// server; every production entry point passes `false`.
+/// server; every production entry point passes `false`. The CNAME
+/// chain lookup is injected the same way, so tests never touch DNS.
 fn handle_connect_resolving(
     mut client: TcpStream,
     allow: &[AllowEntry],
     resolve: impl FnOnce(&str, u16) -> Result<Vec<SocketAddr>>,
     allow_non_global: bool,
+    cloaking: &CloakingOptions,
+    cname_chain: impl FnOnce(&str, &CloakingOptions) -> Result<Vec<String>>,
 ) -> Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(client.try_clone()?);
@@ -268,6 +309,48 @@ fn handle_connect_resolving(
         log_event(false, &host, port, "not in allowlist");
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return Ok(());
+    }
+    // CNAME-cloaking guard (opt-in): an allowlisted subdomain whose
+    // chain ends under another registrable domain is a third party
+    // wearing a first-party name. Log always; deny only on request,
+    // because CDN delegation has the same DNS shape. Lookup failure
+    // is fail-soft and logged as unknown, never as clean.
+    if cloaking.check || cloaking.deny_cloaked {
+        match cname_chain(&host, cloaking) {
+            Ok(chain) => {
+                let assessment = web_fingerprint::assess_cloaking(&host, &chain);
+                if assessment.cloaked {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "kind": "cloaking_suspected",
+                            "host": assessment.host,
+                            "port": port,
+                            "cname_chain": assessment.chain,
+                            "host_registrable": assessment.host_registrable,
+                            "final_registrable": assessment.final_registrable,
+                            "denied": cloaking.deny_cloaked,
+                        })
+                    );
+                    if cloaking.deny_cloaked {
+                        log_event(false, &host, port, "cloaked CNAME to third party");
+                        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                        return Ok(());
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "kind": "cloaking_check_failed",
+                        "host": host,
+                        "port": port,
+                        "detail": format!("{err:#}"),
+                    })
+                );
+            }
+        }
     }
     // Vet every resolved address: a name that resolves (even partly) to
     // non-global space is only ever dialed at a global address, and a
@@ -320,10 +403,11 @@ fn handle_connect_resolving(
 
 /// Serve CONNECT requests on `listen` until killed (or `max_connections`
 /// handled, when set — used by tests and one-shot gates).
-pub fn serve_proxy(
+pub fn serve_proxy_with_options(
     listen: &str,
     allow: Vec<AllowEntry>,
     max_connections: Option<u64>,
+    cloaking: CloakingOptions,
 ) -> Result<()> {
     if allow.is_empty() {
         bail!(
@@ -343,8 +427,9 @@ pub fn serve_proxy(
     for stream in listener.incoming() {
         let stream = stream.context("accept")?;
         let allow = allow.clone();
+        let cloaking = cloaking.clone();
         thread::spawn(move || {
-            if let Err(err) = handle_connect(stream, &allow) {
+            if let Err(err) = handle_connect_with_options(stream, &allow, &cloaking) {
                 eprintln!("bhote egress-proxy: {err:#}");
             }
         });
@@ -475,7 +560,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let _ = handle_connect_resolving(stream, &allow, |_, _| Ok(vec![up_addr]), true);
+            let _ = handle_connect_resolving(
+                stream,
+                &allow,
+                |_, _| Ok(vec![up_addr]),
+                true,
+                &CloakingOptions::default(),
+                |_, _| Ok(Vec::new()),
+            );
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -559,6 +651,8 @@ mod tests {
                     ])
                 },
                 false,
+                &CloakingOptions::default(),
+                |_, _| Ok(Vec::new()),
             )
             .unwrap();
         });
@@ -570,6 +664,98 @@ mod tests {
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.contains("403"), "resp: {resp}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_cloaking_deny_blocks_log_only_tunnels() {
+        // Allowlisted first-party subdomain CNAMEing to a third party:
+        // --deny-cloaked refuses before dialing; check-only logs and
+        // tunnels; a failed lookup is fail-soft and tunnels. Chain is
+        // injected, so no DNS is touched.
+        fn run_once(cloaking: CloakingOptions, chain: Result<Vec<String>>) -> String {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let up_addr = upstream.local_addr().unwrap();
+            thread::spawn(move || {
+                if let Ok((mut s, _)) = upstream.accept() {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).is_ok() {
+                        let _ = s.write_all(&buf);
+                    }
+                }
+            });
+            let allow =
+                parse_allowlist(&[format!("metrics.example.com:{}", up_addr.port())]).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_connect_resolving(
+                    stream,
+                    &allow,
+                    |_, _| Ok(vec![up_addr]),
+                    true,
+                    &cloaking,
+                    |_, _| chain,
+                );
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .write_all(
+                    format!(
+                        "CONNECT metrics.example.com:{} HTTP/1.1\r\n\r\n",
+                        up_addr.port()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if client.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            String::from_utf8_lossy(&head).into_owned()
+        }
+        let cloaked_chain = || Ok(vec!["collector.third-party.example.net".to_string()]);
+        let denied = run_once(
+            CloakingOptions {
+                check: true,
+                deny_cloaked: true,
+                resolver: None,
+            },
+            cloaked_chain(),
+        );
+        assert!(denied.contains("403"), "resp: {denied}");
+        let logged = run_once(
+            CloakingOptions {
+                check: true,
+                deny_cloaked: false,
+                resolver: None,
+            },
+            cloaked_chain(),
+        );
+        assert!(logged.contains("200"), "resp: {logged}");
+        let unknown = run_once(
+            CloakingOptions {
+                check: true,
+                deny_cloaked: true,
+                resolver: None,
+            },
+            Err(anyhow::anyhow!("resolver unreachable")),
+        );
+        assert!(unknown.contains("200"), "resp: {unknown}");
+        // Same-domain chain is not cloaking, even with deny on.
+        let home = run_once(
+            CloakingOptions {
+                check: true,
+                deny_cloaked: true,
+                resolver: None,
+            },
+            Ok(vec!["collector.example.com".to_string()]),
+        );
+        assert!(home.contains("200"), "resp: {home}");
     }
 
     #[test]

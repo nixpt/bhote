@@ -82,6 +82,12 @@ python3 -c 'import json; d=json.load(open("/tmp/bhote_sweep.json")); expect=["ma
 rm -f /tmp/bhote_sweep.json
 
 echo ""
+echo "=== 4c. scan.crush web fingerprint fixture (exactly 10 distinct web sources) ==="
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/web_fingerprint_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" < /dev/null | tee /tmp/bhote_web_sweep.json
+python3 -c 'import json; d=json.load(open("/tmp/bhote_web_sweep.json")); expect=["web_canvas","web_webgl","web_audio","web_fonts","web_automation","web_beacon","web_device_check","web_pre_login_telemetry","web_screen","web_timezone_language"]; assert d["fingerprint_sweep_count"]==10, d; assert d["fingerprint_sources"]==expect, d["fingerprint_sources"]; assert d["fingerprint_sweep_weight"]==110, d["fingerprint_sweep_weight"]; kinds={f["kind"] for f in d["findings"]}; assert {"fingerprint_"+e for e in expect} <= kinds, kinds; print("OK web fingerprint sweep=10:", d["fingerprint_sources"])'
+rm -f /tmp/bhote_web_sweep.json
+
+echo ""
 echo "=== 5. report.crush (crush-essentials: table, csv, html, ndjson + --strict) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format table bhote_scan.json < /dev/null | grep -q "bhote report: FAIL (8 findings)" && echo "OK report table"
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root /tmp --max-steps 5000000 "$ROOT/capsules/report.crush" -- --format csv bhote_scan.json < /dev/null | grep -q "severity,kind,path,evidence" && echo "OK report csv"
