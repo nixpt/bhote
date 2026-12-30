@@ -1,0 +1,21 @@
+[Unit]
+Description=bhote resource-watch guard (runaway/orphan CPU+GPU burn)
+After=network.target
+
+[Service]
+# Warn-only by default: events go to the journal as NDJSON and
+# nothing is signalled. Review the events, wire real coverage
+# (session ledger / heartbeat / lock file), then add --enforce
+# deliberately. See docs/RESOURCE-WATCH.md.
+ExecStart=/usr/local/bin/bhote resource-watch --watch --interval-secs 10 --state %h/.local/state/bhote/resource-watch.json --session-ledger %h/.local/state/bhote/sessions.ndjson --lock-file %t/gpu.lock
+Restart=on-failure
+RestartSec=10
+# The guard only needs to read /proc and signal same-uid processes;
+# it needs no network and no writable paths beyond its state file.
+PrivateNetwork=true
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/bhote
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

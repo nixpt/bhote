@@ -31,6 +31,8 @@ mod injection;
 mod safe_exec;
 mod snapshot;
 mod input_watch;
+mod resource_watch;
+mod checkpoint;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -478,6 +480,100 @@ enum Cmd {
         json: bool,
         paths: Vec<PathBuf>,
     },
+    /// Resource-watch guard: detect sustained runaway/orphaned CPU or
+    /// GPU burn with no live session/heartbeat/lock-holder coverage
+    /// and escalate warn -> SIGTERM -> SIGKILL (signals only with
+    /// --enforce). NDJSON events; exit 0 ok, 2 warned, 1 escalated.
+    /// See docs/RESOURCE-WATCH.md.
+    ResourceWatch {
+        /// Keep sampling (daemon shape) instead of one evaluation.
+        #[arg(long)]
+        watch: bool,
+        /// Watch: stop after this many evaluations.
+        #[arg(long)]
+        count: Option<u64>,
+        /// Watch interval in seconds.
+        #[arg(long, default_value_t = 10)]
+        interval_secs: u64,
+        /// One-shot with no prior state: seconds between the two
+        /// seed/evaluate samples (a CPU rate needs two snapshots).
+        #[arg(long, default_value_t = 2)]
+        sample_secs: u64,
+        /// Persist burn timers/stages/previous ticks across runs
+        /// (cron/systemd-timer shape). Without it, a one-shot can
+        /// never reach SIGTERM/SIGKILL.
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Process table root (default /proc; fixture trees in tests).
+        #[arg(long, default_value = "/proc")]
+        proc_root: PathBuf,
+        /// CPU burn threshold, percent of one core (1400 = 14 cores).
+        #[arg(long, default_value_t = 90.0)]
+        cpu_threshold_pct: f64,
+        /// GPU memory held (MiB) that counts as GPU burn.
+        #[arg(long, default_value_t = 256)]
+        gpu_mem_threshold_mib: u64,
+        /// Continuous uncovered burn before warn.
+        #[arg(long, default_value_t = 600)]
+        sustain_secs: u64,
+        /// Warn stage duration before SIGTERM.
+        #[arg(long, default_value_t = 600)]
+        warn_grace_secs: u64,
+        /// SIGTERM stage duration before SIGKILL.
+        #[arg(long, default_value_t = 120)]
+        term_grace_secs: u64,
+        /// Actually send SIGTERM/SIGKILL (default: warn only).
+        #[arg(long)]
+        enforce: bool,
+        /// With --enforce, log would-be signals and send nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Acknowledge enforcing with no coverage source configured.
+        #[arg(long)]
+        enforce_uncovered: bool,
+        /// Process name (comm) that is always covered (repeatable).
+        #[arg(long)]
+        allow_comm: Vec<String>,
+        /// bhote session ledger: open sessions with a live runner
+        /// cover the runner's descendants.
+        #[arg(long)]
+        session_ledger: Option<PathBuf>,
+        /// Heartbeat NDJSON file; fresh entries naming a pid or
+        /// session cover that process tree (repeatable).
+        #[arg(long)]
+        heartbeat: Vec<PathBuf>,
+        /// Heartbeat freshness window in seconds.
+        #[arg(long, default_value_t = 300)]
+        heartbeat_max_age_secs: u64,
+        /// Flock/pid lock file whose holder is checked against the
+        /// kernel lock table (repeatable). A stale lock covers
+        /// nothing and is reported.
+        #[arg(long)]
+        lock_file: Vec<PathBuf>,
+        /// GPU probe binary (fail-soft; missing/failing degrades to
+        /// CPU + GPU-fd-holder detection).
+        #[arg(long, default_value = "nvidia-smi")]
+        nvidia_smi: PathBuf,
+        /// Replay recorded nvidia-smi compute-apps CSV instead of
+        /// probing (testing / post-incident analysis).
+        #[arg(long)]
+        gpu_snapshot_file: Option<PathBuf>,
+        /// Disable GPU probing.
+        #[arg(long)]
+        no_gpu: bool,
+        /// Only processes with this uid may be signalled (default:
+        /// the invoking uid; uid 0 is always refused). Set this
+        /// when running the guard as root over a user's jobs.
+        #[arg(long)]
+        uid: Option<u32>,
+    },
+    /// Checkpoint provenance: hash-chained manifest, verified
+    /// loadability, and a gate that refuses teardown/upload of an
+    /// unverified checkpoint. See docs/RESOURCE-WATCH.md.
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointCmd,
+    },
     /// Scan files/directories with operator-supplied YARA rules (yara-x);
     /// emits the standard `{ ok, findings }` JSON report. Requires the
     /// `yara` cargo feature.
@@ -692,6 +788,97 @@ enum DeleteGuardCmd {
     Status {
         #[arg(long)]
         root: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct ProbeArgs {
+    /// Load-probe program: run with the checkpoint path ({} in an
+    /// argument is replaced, otherwise the path is appended).
+    /// Exit 0 means the checkpoint loads. This is the only honest
+    /// loadability test for pickle-shaped weights.
+    #[arg(long)]
+    load_probe: Option<PathBuf>,
+    /// Argument to the load probe (repeatable).
+    #[arg(long)]
+    load_probe_arg: Vec<String>,
+    /// Load-probe timeout in seconds.
+    #[arg(long, default_value_t = 600)]
+    probe_timeout_secs: u64,
+}
+
+impl ProbeArgs {
+    fn probe(&self) -> Option<checkpoint::Probe> {
+        self.load_probe.as_ref().map(|program| {
+            let mut argv = vec![program.display().to_string()];
+            argv.extend(self.load_probe_arg.iter().cloned());
+            checkpoint::Probe {
+                argv,
+                timeout: Duration::from_secs(self.probe_timeout_secs),
+            }
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum CheckpointCmd {
+    /// Hash a checkpoint, check loadability, append a hash-chained
+    /// manifest record. Exit 1 if recorded unverified.
+    Record {
+        /// Append-only NDJSON checkpoint manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Checkpoint file or directory.
+        path: PathBuf,
+        /// Training run identifier for provenance.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Session identifier for provenance (correlates with the
+        /// session ledger / heartbeats).
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Source revision for provenance.
+        #[arg(long)]
+        git_rev: Option<String>,
+        /// Producing command for provenance.
+        #[arg(long)]
+        command: Option<String>,
+        #[command(flatten)]
+        probe: ProbeArgs,
+    },
+    /// Re-hash and re-check a checkpoint against its manifest
+    /// record. Exit 0 only when hash and loadability both pass.
+    Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Checkpoint file or directory (default: path in record).
+        path: Option<PathBuf>,
+        /// Verify a specific record instead of the latest for path.
+        #[arg(long)]
+        checkpoint_id: Option<String>,
+        #[command(flatten)]
+        probe: ProbeArgs,
+    },
+    /// Verify, then run the trailing command only if verified.
+    /// Refuses (exit 1, command never runs) on an unverified
+    /// checkpoint — the teardown/upload gate.
+    Gate {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Checkpoint file or directory being gated. Required:
+        /// the artifact an irreversible command depends on should
+        /// be named explicitly, never inferred.
+        path: PathBuf,
+        #[arg(long)]
+        checkpoint_id: Option<String>,
+        /// Purpose label recorded in the verdict: teardown, upload, …
+        #[arg(long, default_value = "teardown")]
+        purpose: String,
+        #[command(flatten)]
+        probe: ProbeArgs,
+        /// Command to run only when verified (after `--`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        then: Vec<String>,
     },
 }
 
@@ -2286,6 +2473,116 @@ fn main() -> ExitCode {
             exceptions,
             exceptions_key,
         ),
+        Cmd::ResourceWatch {
+            watch,
+            count,
+            interval_secs,
+            sample_secs,
+            state,
+            proc_root,
+            cpu_threshold_pct,
+            gpu_mem_threshold_mib,
+            sustain_secs,
+            warn_grace_secs,
+            term_grace_secs,
+            enforce,
+            dry_run,
+            enforce_uncovered,
+            allow_comm,
+            session_ledger,
+            heartbeat,
+            heartbeat_max_age_secs,
+            lock_file,
+            nvidia_smi,
+            gpu_snapshot_file,
+            no_gpu,
+            uid,
+        } => {
+            let mut cfg = resource_watch::Config {
+                proc_root,
+                cpu_threshold_pct,
+                gpu_mem_threshold_mib,
+                sustain_secs,
+                warn_grace_secs,
+                term_grace_secs,
+                enforce,
+                dry_run,
+                enforce_uncovered,
+                allow_comm,
+                session_ledger,
+                heartbeat_files: heartbeat,
+                heartbeat_max_age_secs,
+                lock_files: lock_file,
+                ..resource_watch::Config::default()
+            };
+            cfg.self_pid = std::process::id();
+            if let Some(uid) = uid {
+                cfg.uid = uid;
+            }
+            let gpu_source = if no_gpu {
+                resource_watch::GpuSource::Off
+            } else if let Some(snapshot) = gpu_snapshot_file {
+                resource_watch::GpuSource::Snapshot(snapshot)
+            } else {
+                resource_watch::GpuSource::Probe(nvidia_smi)
+            };
+            resource_watch::run(resource_watch::RunOpts {
+                cfg,
+                watch,
+                count,
+                interval_secs,
+                sample_secs,
+                state_path: state,
+                gpu_source,
+            })
+        }
+        Cmd::Checkpoint { action } => match action {
+            CheckpointCmd::Record {
+                manifest,
+                path,
+                run_id,
+                session_id,
+                git_rev,
+                command,
+                probe,
+            } => checkpoint::cmd_record(checkpoint::RecordOpts {
+                manifest,
+                path,
+                provenance: checkpoint::Provenance {
+                    run_id,
+                    session_id,
+                    git_rev,
+                    command,
+                },
+                probe: probe.probe(),
+            }),
+            CheckpointCmd::Verify {
+                manifest,
+                path,
+                checkpoint_id,
+                probe,
+            } => checkpoint::cmd_verify(checkpoint::VerifyOpts {
+                manifest,
+                path,
+                checkpoint_id,
+                probe: probe.probe(),
+            }),
+            CheckpointCmd::Gate {
+                manifest,
+                path,
+                checkpoint_id,
+                purpose,
+                probe,
+                then,
+            } => checkpoint::cmd_gate(checkpoint::GateOpts {
+                manifest,
+                path: Some(path),
+                checkpoint_id,
+                probe: probe.probe(),
+                purpose,
+                then,
+            }),
+        },
         #[cfg(feature = "yara")]
         Cmd::ScanYara {
             rules,
