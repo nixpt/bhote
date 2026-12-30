@@ -534,25 +534,61 @@ fn notify(alarm: &serde_json::Value) {
         .status();
 }
 
-fn add_watches(
-    inotify: &mut inotify::Inotify,
-    root: &Path,
-    exclude: &Regex,
-    map: &mut BTreeMap<inotify::WatchDescriptor, PathBuf>,
-) {
+/// A watched directory, with the identity it had when the watch was
+/// added. The dev/ino pair is what lets pruning tell "this watch's
+/// directory is gone" apart from "the kernel reused this descriptor
+/// for a different, live directory" (or the directory moved within
+/// the root and its path was updated via MOVED_TO).
+#[derive(Debug, Clone)]
+struct WatchedDir {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl WatchedDir {
+    fn is_current(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&self.path)
+            .is_ok_and(|m| m.is_dir() && m.dev() == self.dev && m.ino() == self.ino)
+    }
+}
+
+type WatchMap = BTreeMap<inotify::WatchDescriptor, WatchedDir>;
+/// Kernel watches we removed ourselves, per descriptor: each removal
+/// queues an IN_IGNORED that must not prune a live watch that later
+/// reuses the same descriptor number.
+type PendingIgnored = BTreeMap<inotify::WatchDescriptor, usize>;
+
+fn add_watches(inotify: &mut inotify::Inotify, root: &Path, exclude: &Regex, map: &mut WatchMap) {
     use inotify::WatchMask;
+    use std::os::unix::fs::MetadataExt;
     let mask = WatchMask::DELETE
         | WatchMask::DELETE_SELF
         | WatchMask::MOVED_FROM
         | WatchMask::CREATE
-        | WatchMask::MOVED_TO;
+        | WatchMask::MOVED_TO
+        | WatchMask::MOVE_SELF;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if exclude.is_match(&dir.to_string_lossy()) {
             continue;
         }
+        let Ok(meta) = fs::metadata(&dir) else {
+            continue; // vanished between event and watch: nothing to watch
+        };
+        if !meta.is_dir() {
+            continue;
+        }
         if let Ok(wd) = inotify.watches().add(&dir, mask) {
-            map.insert(wd, dir.clone());
+            map.insert(
+                wd,
+                WatchedDir {
+                    path: dir.clone(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                },
+            );
         }
         if let Ok(rd) = fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -564,11 +600,119 @@ fn add_watches(
     }
 }
 
+/// A directory appeared in a watched parent. `intersects`, not
+/// `contains(CREATE | MOVED_TO)`: the latter demands both bits at
+/// once and is never true, so new directories were never watched.
+fn is_new_dir_event(mask: inotify::EventMask) -> bool {
+    use inotify::EventMask;
+    mask.intersects(EventMask::CREATE | EventMask::MOVED_TO) && mask.contains(EventMask::ISDIR)
+}
+
+fn is_delete_event(mask: inotify::EventMask) -> bool {
+    use inotify::EventMask;
+    mask.intersects(EventMask::DELETE | EventMask::DELETE_SELF | EventMask::MOVED_FROM)
+}
+
+/// Drop map entries whose directory is gone or replaced, removing the
+/// kernel watch where it still exists (e.g. a directory moved out of
+/// the root keeps its watch on the moved inode). Returns pruned count.
+fn prune_stale_watches(
+    inotify: &mut inotify::Inotify,
+    map: &mut WatchMap,
+    pending_ignored: &mut PendingIgnored,
+) -> usize {
+    let stale: Vec<inotify::WatchDescriptor> = map
+        .iter()
+        .filter(|(_, watched)| !watched.is_current())
+        .map(|(wd, _)| wd.clone())
+        .collect();
+    for wd in &stale {
+        map.remove(wd);
+        if inotify.watches().remove(wd.clone()).is_ok() {
+            *pending_ignored.entry(wd.clone()).or_default() += 1;
+        }
+    }
+    stale.len()
+}
+
+/// IN_IGNORED: the kernel removed a watch (directory deleted,
+/// unmounted, or removed by us). Prune the map entry unless it now
+/// names a live directory — descriptor reuse, or a within-root move
+/// already updated via MOVED_TO.
+fn handle_ignored(
+    map: &mut WatchMap,
+    pending_ignored: &mut PendingIgnored,
+    wd: &inotify::WatchDescriptor,
+) {
+    if let Some(count) = pending_ignored.get_mut(wd) {
+        *count -= 1;
+        if *count == 0 {
+            pending_ignored.remove(wd);
+        }
+        return;
+    }
+    if map.get(wd).is_some_and(|watched| !watched.is_current()) {
+        map.remove(wd);
+    }
+}
+
+/// Rebuild watch coverage after IN_Q_OVERFLOW dropped events: prune
+/// entries for directories that no longer exist at their path, then
+/// re-walk the root so directories created during the overflow (whose
+/// CREATE events were dropped) become watched. Re-adding an existing
+/// watch returns its descriptor, so live entries are refreshed, not
+/// duplicated. Returns (pruned, total watches).
+fn resync_watches(
+    inotify: &mut inotify::Inotify,
+    root: &Path,
+    exclude: &Regex,
+    map: &mut WatchMap,
+    pending_ignored: &mut PendingIgnored,
+) -> (usize, usize) {
+    let pruned = prune_stale_watches(inotify, map, pending_ignored);
+    add_watches(inotify, root, exclude, map);
+    (pruned, map.len())
+}
+
+/// If every watch is gone the guard is blind: try one resync (the
+/// root may have been recreated), then fail loudly instead of
+/// blocking forever on an inotify fd with no watches.
+fn ensure_watches(
+    inotify: &mut inotify::Inotify,
+    root: &Path,
+    exclude: &Regex,
+    map: &mut WatchMap,
+    pending_ignored: &mut PendingIgnored,
+) -> Result<()> {
+    if !map.is_empty() {
+        return Ok(());
+    }
+    let (_, watches) = resync_watches(inotify, root, exclude, map, pending_ignored);
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": "bhote.delete_guard.v1", "kind": "watch_lost",
+            "severity": "critical", "root": root, "watches": watches,
+            "note": "all watches lost; resync attempted",
+        })
+    );
+    let _ = std::io::stdout().flush();
+    if map.is_empty() {
+        anyhow::bail!(
+            "delete-guard lost all watches under {} and resync found nothing to watch; \
+             refusing to run blind",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn cmd_watch(cfg: Config) -> Result<ExitCode> {
     use inotify::{EventMask, Inotify};
     let exclude = exclude_regex();
     let mut inotify = Inotify::init().context("inotify init")?;
-    let mut map = BTreeMap::new();
+    let mut map = WatchMap::new();
+    let mut pending_ignored = PendingIgnored::new();
     add_watches(&mut inotify, &cfg.root, &exclude, &mut map);
     println!(
         "{}",
@@ -579,36 +723,125 @@ pub fn cmd_watch(cfg: Config) -> Result<ExitCode> {
             "watches": map.len(),
         })
     );
+    ensure_watches(
+        &mut inotify,
+        &cfg.root,
+        &exclude,
+        &mut map,
+        &mut pending_ignored,
+    )?;
     let mut guard = Guard::new(cfg);
     let mut burst = Burst::new(guard.cfg.threshold, guard.cfg.window);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let events = inotify.read_events_blocking(&mut buf).context("inotify read")?;
-        for event in events {
-            let Some(dir) = map.get(&event.wd).cloned() else { continue };
-            let path = match event.name {
+        let events = inotify
+            .read_events_blocking(&mut buf)
+            .context("inotify read")?;
+        // Own the events: handling one may add/remove watches, and the
+        // iterator borrows the read buffer.
+        let events: Vec<_> = events
+            .map(|e| (e.wd.clone(), e.mask, e.name.map(|n| n.to_owned())))
+            .collect();
+        for (wd, mask, name) in events {
+            if mask.contains(EventMask::Q_OVERFLOW) {
+                // Events were dropped: deletes may have been missed
+                // and the watch set is stale. Resync coverage and say
+                // so loudly; never silently continue half-blind. The
+                // burst counter keeps what it already counted.
+                let (pruned, watches) = resync_watches(
+                    &mut inotify,
+                    &guard.cfg.root,
+                    &exclude,
+                    &mut map,
+                    &mut pending_ignored,
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": "bhote.delete_guard.v1", "kind": "watch_overflow",
+                        "severity": "high", "root": guard.cfg.root,
+                        "pruned_watches": pruned, "watches": watches,
+                        "note": "inotify queue overflow: events dropped, watch set resynced; \
+                                 deletes during the overflow may have been missed",
+                    })
+                );
+                let _ = std::io::stdout().flush();
+                ensure_watches(
+                    &mut inotify,
+                    &guard.cfg.root,
+                    &exclude,
+                    &mut map,
+                    &mut pending_ignored,
+                )?;
+                continue;
+            }
+            if mask.contains(EventMask::IGNORED) {
+                handle_ignored(&mut map, &mut pending_ignored, &wd);
+                ensure_watches(
+                    &mut inotify,
+                    &guard.cfg.root,
+                    &exclude,
+                    &mut map,
+                    &mut pending_ignored,
+                )?;
+                continue;
+            }
+            let Some(dir) = map.get(&wd).map(|w| w.path.clone()) else {
+                continue;
+            };
+            let path = match name {
                 Some(name) => dir.join(name),
                 None => dir.clone(),
             };
-            if event.mask.contains(EventMask::CREATE | EventMask::MOVED_TO)
-                && event.mask.contains(EventMask::ISDIR)
-            {
+            if is_new_dir_event(mask) {
                 add_watches(&mut inotify, &path, &exclude, &mut map);
                 continue;
             }
-            if !(event.mask.contains(EventMask::DELETE)
-                || event.mask.contains(EventMask::DELETE_SELF)
-                || event.mask.contains(EventMask::MOVED_FROM))
+            if mask.contains(EventMask::MOVE_SELF) {
+                // Watched directory moved. Within the root, MOVED_TO
+                // already updated its path and it stays current; moved
+                // out (or replaced), prune it and its kernel watch.
+                // The move itself was already counted via MOVED_FROM
+                // on the parent, so do not count it again here.
+                if map.get(&wd).is_some_and(|w| !w.is_current()) {
+                    map.remove(&wd);
+                    if inotify.watches().remove(wd.clone()).is_ok() {
+                        *pending_ignored.entry(wd.clone()).or_default() += 1;
+                    }
+                }
+                ensure_watches(
+                    &mut inotify,
+                    &guard.cfg.root,
+                    &exclude,
+                    &mut map,
+                    &mut pending_ignored,
+                )?;
+                continue;
+            }
+            if !is_delete_event(mask) {
+                continue;
+            }
+            if !exclude.is_match(&path.to_string_lossy())
+                && let Some(paths) = burst.push(path, Instant::now())
             {
-                continue;
-            }
-            if exclude.is_match(&path.to_string_lossy()) {
-                continue;
-            }
-            if let Some(paths) = burst.push(path, Instant::now()) {
                 let alarm = guard.fire(&paths, guard.cfg.window);
                 println!("{alarm}");
                 let _ = std::io::stdout().flush();
+            }
+            if mask.contains(EventMask::DELETE_SELF) {
+                // The watched directory itself is gone; IN_IGNORED
+                // follows, but prune now so a reused descriptor is
+                // not shadowed by the stale entry.
+                if map.get(&wd).is_some_and(|w| !w.is_current()) {
+                    map.remove(&wd);
+                }
+                ensure_watches(
+                    &mut inotify,
+                    &guard.cfg.root,
+                    &exclude,
+                    &mut map,
+                    &mut pending_ignored,
+                )?;
             }
         }
     }
@@ -786,6 +1019,135 @@ mod tests {
         assert_eq!(alarm["scope_of_burst"], "HOME-WIDE");
         assert!(alarm["killed"].to_string().contains("opencode#700"));
         assert!(!alarm["killed"].to_string().contains("701"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_dir_event_is_intersects_not_contains_both() {
+        use inotify::EventMask;
+        // Regression: contains(CREATE | MOVED_TO) requires both bits
+        // simultaneously and is never true for a real event.
+        assert!(is_new_dir_event(EventMask::CREATE | EventMask::ISDIR));
+        assert!(is_new_dir_event(EventMask::MOVED_TO | EventMask::ISDIR));
+        assert!(!is_new_dir_event(EventMask::CREATE));
+        assert!(!is_new_dir_event(EventMask::MOVED_TO));
+        assert!(!is_new_dir_event(EventMask::ISDIR));
+        assert!(!is_new_dir_event(EventMask::DELETE | EventMask::ISDIR));
+        assert!(is_delete_event(EventMask::DELETE));
+        assert!(is_delete_event(EventMask::DELETE_SELF));
+        assert!(is_delete_event(EventMask::MOVED_FROM | EventMask::ISDIR));
+        assert!(!is_delete_event(EventMask::CREATE | EventMask::ISDIR));
+        assert!(!is_delete_event(EventMask::IGNORED));
+        assert!(!is_delete_event(EventMask::Q_OVERFLOW));
+    }
+
+    fn drain_events(
+        inotify: &mut inotify::Inotify,
+    ) -> Vec<(
+        inotify::WatchDescriptor,
+        inotify::EventMask,
+        Option<std::ffi::OsString>,
+    )> {
+        let mut buf = [0u8; 64 * 1024];
+        inotify
+            .read_events_blocking(&mut buf)
+            .unwrap()
+            .map(|e| (e.wd.clone(), e.mask, e.name.map(|n| n.to_owned())))
+            .collect()
+    }
+
+    fn watched_paths(map: &WatchMap) -> BTreeSet<PathBuf> {
+        map.values().map(|w| w.path.clone()).collect()
+    }
+
+    #[test]
+    fn newly_created_dir_gets_watched_and_its_deletes_seen() {
+        let base = std::env::temp_dir().join(format!("bhote-dg-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("home");
+        fs::create_dir_all(&root).unwrap();
+        let exclude = exclude_regex();
+        let mut inotify = inotify::Inotify::init().unwrap();
+        let mut map = WatchMap::new();
+        add_watches(&mut inotify, &root, &exclude, &mut map);
+        assert_eq!(watched_paths(&map), BTreeSet::from([root.clone()]));
+
+        // Create a directory after startup: its CREATE|ISDIR event is
+        // what must add the watch (the intersects regression).
+        let new_dir = root.join("fresh");
+        fs::create_dir(&new_dir).unwrap();
+        let events = drain_events(&mut inotify);
+        let mut added = false;
+        for (wd, mask, name) in &events {
+            if is_new_dir_event(*mask) {
+                let parent = map.get(wd).unwrap().path.clone();
+                add_watches(
+                    &mut inotify,
+                    &parent.join(name.as_ref().unwrap()),
+                    &exclude,
+                    &mut map,
+                );
+                added = true;
+            }
+        }
+        assert!(added, "no new-dir event in {events:?}");
+        assert!(watched_paths(&map).contains(&new_dir));
+
+        // A delete inside the new directory is now visible.
+        let victim = new_dir.join("victim.txt");
+        fs::write(&victim, "x").unwrap();
+        fs::remove_file(&victim).unwrap();
+        let events = drain_events(&mut inotify);
+        assert!(
+            events.iter().any(|(wd, mask, name)| {
+                is_delete_event(*mask)
+                    && map.get(wd).is_some_and(|w| w.path == new_dir)
+                    && name.as_deref() == Some(std::ffi::OsStr::new("victim.txt"))
+            }),
+            "delete in new dir not seen: {events:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_and_resync_drop_removed_and_pick_up_new_dirs() {
+        let base = std::env::temp_dir().join(format!("bhote-dg-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("home");
+        let gone = root.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let exclude = exclude_regex();
+        let mut inotify = inotify::Inotify::init().unwrap();
+        let mut map = WatchMap::new();
+        let mut pending = PendingIgnored::new();
+        add_watches(&mut inotify, &root, &exclude, &mut map);
+        assert!(watched_paths(&map).contains(&gone));
+        let root_wd = map
+            .iter()
+            .find(|(_, w)| w.path == root)
+            .map(|(wd, _)| wd.clone())
+            .unwrap();
+
+        // IGNORED for a live watch (descriptor reuse / within-root
+        // move) must not prune it.
+        handle_ignored(&mut map, &mut pending, &root_wd);
+        assert!(watched_paths(&map).contains(&root));
+
+        // Directory removed + another created while events were
+        // dropped (overflow): resync prunes one, picks up the other.
+        fs::remove_dir(&gone).unwrap();
+        let fresh = root.join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        let (pruned, watches) =
+            resync_watches(&mut inotify, &root, &exclude, &mut map, &mut pending);
+        assert!(pruned >= 1, "pruned {pruned}");
+        assert!(!watched_paths(&map).contains(&gone));
+        assert!(watched_paths(&map).contains(&fresh));
+        assert!(watched_paths(&map).contains(&root));
+        assert_eq!(watches, map.len());
+
+        // Pruning again is a no-op for live watches.
+        assert_eq!(prune_stale_watches(&mut inotify, &mut map, &mut pending), 0);
         let _ = fs::remove_dir_all(&base);
     }
 }
