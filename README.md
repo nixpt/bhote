@@ -45,6 +45,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **SARIF 2.1.0 export:** `bhote report --sarif <file>` or `--format sarif` deduplicates finding kinds into driver rules, maps `critical`/`high` to `error`, `medium` to `warning`, and `low`/`info` to `note`, and attaches stable `bhote/v1` partial fingerprints for code-scanning ingestion.
 - **Preflight diagnostics:** `bhote doctor [--json] [--strict] [--systemd-dir <dir>]` probes Landlock ABI, seccomp support, user namespaces, cgroup v2 controllers, and audits installed `bhote*.service`/`.timer` units (missing `ExecStart`, non-executable targets, shell-wrapped commands). Fails on missing Landlock/seccomp (or disabled userns for non-root), warns on optional cgroup/userns gaps, and with `--strict` also exits 1 on warnings.
 - **Hash-chained session ledger:** `bhote session run` records a `start` entry before spawning the sandboxed child and an `exit` entry after it (command, resolved executable SHA-256, profile target/SHA-256, cwd, uid, runner pid, timestamps, duration, exit code/signal/timeout/error). Entries are single-write NDJSON lines with `seq`, `prev_hash`, and a canonical SHA-256 `hash` over the entry; `bhote session verify [--expect-head <hash>]` detects edits, reordering, insertions, missing exits, and (when the head is pinned externally) truncation. Writes use `0600` ledger files and a short-lived lock file; the chain is tamper-evident, not tamper-proof, so publish the head hash separately if truncation matters.
+- **Archive scanner:** `bhote archive <file> [--json] [--strict]` inspects tar, tar.gz, and zip files without extracting: flags `..`/absolute/Windows-drive paths, symlink/hardlink escapes, special files, setuid/setgid bits, embedded ELF/scripts/nested archives, duplicate entries, unknown/unsupported entries, and decompression bombs (entry/total size, ratio, entry-count caps via `--max-entries`, `--max-uncompressed-mb`, `--max-entry-mb`, `--max-ratio`). Output uses the same `{ ok, findings }` JSON shape as reports, so it pipes directly into `bhote report`.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -160,6 +161,10 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
   --ledger /var/lib/bhote/sessions.ndjson -- /path/to/app --flag
 ./host/target/release/bhote session verify /var/lib/bhote/sessions.ndjson --expect-head <published-hash>
 ./host/target/release/bhote session list /var/lib/bhote/sessions.ndjson --json
+# 7. Audit tar / tar.gz / zip archives safely without extracting (tar/zip/gzip)
+./host/target/release/bhote archive /tmp/upload.zip --strict
+./host/target/release/bhote archive /tmp/upload.tar.gz --json > /tmp/archive.json
+./host/target/release/bhote archive big.zip --max-entries 5000 --max-uncompressed-mb 256 --max-entry-mb 64 --max-ratio 100
 ```
 
 Notes:

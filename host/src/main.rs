@@ -5,6 +5,7 @@
 
 mod profile_diff;
 mod doctor;
+mod archive;
 mod quarantine;
 mod report;
 mod session;
@@ -161,6 +162,29 @@ enum Cmd {
     Session {
         #[command(subcommand)]
         cmd: SessionCmd,
+    },
+    /// Scan a tar, tar.gz, or zip archive without extracting it.
+    Archive {
+        /// Archive file to inspect.
+        archive: PathBuf,
+        /// Emit JSON report (compatible with `bhote report`).
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 when the archive has high/critical findings.
+        #[arg(long)]
+        strict: bool,
+        /// Maximum number of entries (default 10000).
+        #[arg(long)]
+        max_entries: Option<usize>,
+        /// Maximum total uncompressed MiB (default 512).
+        #[arg(long)]
+        max_uncompressed_mb: Option<u64>,
+        /// Maximum single-entry uncompressed MiB (default 256).
+        #[arg(long)]
+        max_entry_mb: Option<u64>,
+        /// Maximum compression ratio for entries above 1 MiB (default 200).
+        #[arg(long)]
+        max_ratio: Option<u64>,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -958,6 +982,46 @@ fn cmd_profile_diff(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_archive(
+    path: PathBuf,
+    json: bool,
+    strict: bool,
+    max_entries: Option<usize>,
+    max_uncompressed_mb: Option<u64>,
+    max_entry_mb: Option<u64>,
+    max_ratio: Option<u64>,
+) -> Result<ExitCode> {
+    let mut cfg = archive::ScanConfig::default();
+    if let Some(v) = max_entries {
+        cfg.max_entries = v;
+    }
+    if let Some(v) = max_uncompressed_mb {
+        cfg.max_uncompressed = v.saturating_mul(1024 * 1024);
+    }
+    if let Some(v) = max_entry_mb {
+        cfg.max_entry_size = v.saturating_mul(1024 * 1024);
+    }
+    if let Some(v) = max_ratio {
+        cfg.max_ratio = v;
+    }
+    let report = archive::scan_path(&path, &cfg)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", archive::render_text(&report));
+    }
+    let ok = report
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if strict && !ok {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_doctor(json: bool, strict: bool, systemd_dir: Vec<PathBuf>) -> Result<ExitCode> {
     let dirs = if systemd_dir.is_empty() {
         doctor::default_systemd_dirs()
@@ -1096,6 +1160,23 @@ fn main() -> ExitCode {
             systemd_dir,
         } => cmd_doctor(json, strict, systemd_dir),
         Cmd::Session { cmd } => cmd_session(cmd),
+        Cmd::Archive {
+            archive,
+            json,
+            strict,
+            max_entries,
+            max_uncompressed_mb,
+            max_entry_mb,
+            max_ratio,
+        } => cmd_archive(
+            archive,
+            json,
+            strict,
+            max_entries,
+            max_uncompressed_mb,
+            max_entry_mb,
+            max_ratio,
+        ),
         Cmd::Report {
             input,
             format,
