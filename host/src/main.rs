@@ -636,15 +636,15 @@ fn cmd_session_run(
     let spec = load_profile_spec(&profile)?;
     let exe = resolve_executable(&command[0])?;
     let exe_sha256 = sha256_file(&exe)?;
-    if let Some(expected) = verify_sha256 {
-        if !exe_sha256.eq_ignore_ascii_case(expected.trim()) {
-            bail!(
-                "binary integrity check failed for {}: expected {}, got {}",
-                exe.display(),
-                expected.trim(),
-                exe_sha256
-            );
-        }
+    if let Some(expected) = verify_sha256
+        && !exe_sha256.eq_ignore_ascii_case(expected.trim())
+    {
+        bail!(
+            "binary integrity check failed for {}: expected {}, got {}",
+            exe.display(),
+            expected.trim(),
+            exe_sha256
+        );
     }
     let profile_sha256 = sha256_file(&profile)?;
     let meta = session::StartMeta {

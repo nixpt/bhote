@@ -60,7 +60,7 @@ impl LedgerLock {
                 .open(&path)
             {
                 Ok(mut f) => {
-                    let _ = write!(f, "{}\n", std::process::id());
+                    let _ = writeln!(f, "{}", std::process::id());
                     return Ok(Self { path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -154,11 +154,11 @@ fn read_tail(path: &Path) -> Result<Tail> {
 }
 
 fn append_entry(ledger: &Path, mut entry: Map<String, Value>) -> Result<(u64, String)> {
-    if let Some(parent) = ledger.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create ledger directory {}", parent.display()))?;
-        }
+    if let Some(parent) = ledger.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create ledger directory {}", parent.display()))?;
     }
     let _lock = LedgerLock::acquire(ledger)?;
     let tail = read_tail(ledger)?;
