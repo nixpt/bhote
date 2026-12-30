@@ -7,6 +7,7 @@ mod profile_diff;
 mod doctor;
 mod archive;
 mod exceptions;
+mod inspect;
 mod quarantine;
 mod report;
 mod session;
@@ -223,6 +224,17 @@ enum Cmd {
         /// Sidecar path (default: <manifest>.sig.json).
         #[arg(long)]
         signature: Option<PathBuf>,
+    },
+    /// Parse a native binary (ELF/PE/Mach-O/COFF) with the `object` crate:
+    /// format, architecture, imports, sections, symbols, and disguise
+    /// findings (`hidden_elf`, `magic_mismatch`, `malformed_object`).
+    /// Exits 1 when a high/critical finding is present.
+    Inspect {
+        /// File to inspect.
+        path: PathBuf,
+        /// Output format: `json` (default, scanner-compatible findings) or `text`.
+        #[arg(long, default_value = "json")]
+        format: String,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -1226,6 +1238,17 @@ fn cmd_verify_manifest(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_inspect(path: PathBuf, format: String) -> Result<ExitCode> {
+    let report = inspect::inspect_file(&path)?;
+    match format.as_str() {
+        "json" => println!("{}", serde_json::to_string(&report)?),
+        "text" => print!("{}", inspect::render_text(&report)),
+        other => bail!("unknown inspect format `{other}` (expected json|text)"),
+    }
+    Ok(if report.ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
@@ -1475,6 +1498,7 @@ fn main() -> ExitCode {
             public_key,
             signature,
         } => cmd_verify_manifest(manifest, public_key, signature),
+        Cmd::Inspect { path, format } => cmd_inspect(path, format),
         Cmd::Report {
             input,
             format,

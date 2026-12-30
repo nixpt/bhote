@@ -118,7 +118,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 
 ## Host Runner & Visual Reports (`host/` — `bhote`)
 
-Standalone Rust launcher, enforcer, and report renderer depending only on public `crates.io` crates (**`zandbox = "0.2.0"`** and **`noonoo = "0.21.0"`** with `default-features = false, features = ["std"]` — zero third-party deps inside `noonoo`).
+Standalone Rust launcher, enforcer, native-binary inspector, and report renderer depending only on public `crates.io` crates (**`zandbox = "0.2.0"`**, **`noonoo = "0.21.0"`** with `default-features = false, features = ["std"]` — zero third-party deps inside `noonoo` — and **`object = "0.41"`** read-only, for ELF/PE/Mach-O/COFF parsing).
 
 *(Why `noonoo` instead of `arniko`: `noonoo` renders HTML+CSS directly to SVG with zero external deps, whereas `arniko` `0.3.x` pulls `vello`/`bliss`/`winit` GPU UI crates.)*
 
@@ -147,6 +147,12 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote keygen   # ~/.local/state/bhote/signing.{key,pub}
 ./host/target/release/bhote sign-manifest ~/.local/state/bhote/quarantine/<id>/manifest.json
 ./host/target/release/bhote verify-manifest ~/.local/state/bhote/quarantine/<id>/manifest.json
+# 6. Inspect a native binary with a real object parse (the Crush scanner only
+#    sniffs magic bytes): format/arch/imports/sections/symbols as JSON, with
+#    hidden_elf / magic_mismatch / malformed_object findings in the same
+#    {kind, severity, path, evidence} shape as scan. Exits 1 on high findings.
+./host/target/release/bhote inspect /path/to/suspect.js
+./host/target/release/bhote inspect --format text /bin/true
 
 # 7. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
 ./host/target/release/bhote report --input /tmp/scan.json \
@@ -271,7 +277,7 @@ intentional sabotage patterns).
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:
 
-- **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"` + `noonoo = "0.21.0"`).
+- **`host`**: `cargo test`, `cargo clippy --all-targets -- -D warnings`, and release build for `host/` (`zandbox = "0.2.0"` + `noonoo = "0.21.0"` + `object = "0.41"`).
 - **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
 - **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 
