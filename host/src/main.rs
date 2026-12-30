@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod profile_diff;
 mod quarantine;
 mod report;
 
@@ -124,6 +125,20 @@ enum Cmd {
         /// Override quarantine vault directory.
         #[arg(long)]
         vault: Option<PathBuf>,
+    },
+    /// Compare two emitted bhote.zandbox_profile.v1 profiles and report
+    /// capabilities, filesystem paths, egress, namespaces, and limits widened.
+    ProfileDiff {
+        /// Baseline profile JSON.
+        before: PathBuf,
+        /// Candidate profile JSON.
+        after: PathBuf,
+        /// Emit machine-readable JSON (bhote.profile_diff.v1).
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 when the candidate profile widens the security posture.
+        #[arg(long)]
+        strict: bool,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -692,6 +707,25 @@ fn cmd_restore(id: String, vault: Option<PathBuf>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_profile_diff(
+    before: PathBuf,
+    after: PathBuf,
+    json: bool,
+    strict: bool,
+) -> Result<ExitCode> {
+    let diff = profile_diff::load_and_diff(&before, &after)?;
+    if json {
+        println!("{}", profile_diff::to_json(&diff));
+    } else {
+        print!("{}", profile_diff::render_text(&diff));
+    }
+    if strict && diff.has_widening() {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_report(
     input: String,
     format: String,
@@ -792,6 +826,12 @@ fn main() -> ExitCode {
             reason,
         } => cmd_quarantine(path, vault, reason),
         Cmd::Restore { id, vault } => cmd_restore(id, vault),
+        Cmd::ProfileDiff {
+            before,
+            after,
+            json,
+            strict,
+        } => cmd_profile_diff(before, after, json, strict),
         Cmd::Report {
             input,
             format,
