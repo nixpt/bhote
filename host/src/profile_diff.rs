@@ -59,6 +59,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "env_allow",
     "path_env",
     "cgroup",
+    "fingerprint_mask",
 ];
 
 fn str_list(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>> {
@@ -441,6 +442,72 @@ fn compare_field(
             }
             _ => push_changed!("min_zandbox_version changed".into()),
         },
+        "fingerprint_mask" => {
+            // Absent fragment = unmasked. Removing the fragment or
+            // disabling it, opting a mask out, or dropping normalize
+            // widens; the reverse narrows.
+            let frag = |obj: &Map<String, Value>| {
+                obj.get(key).and_then(Value::as_object).cloned().unwrap_or_default()
+            };
+            let (old_f, new_f) = (frag(before), frag(after));
+            let enabled = |f: &Map<String, Value>| {
+                f.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+            };
+            match (enabled(&old_f), enabled(&new_f)) {
+                (true, false) => push_widen!("fingerprint mask disabled".into()),
+                (false, true) => push_narrow!("fingerprint mask enabled".into()),
+                _ => {}
+            }
+            if enabled(&old_f) && enabled(&new_f) {
+                let normalize = |f: &Map<String, Value>| {
+                    f.get("normalize").and_then(Value::as_bool).unwrap_or(true)
+                };
+                match (normalize(&old_f), normalize(&new_f)) {
+                    (true, false) => {
+                        push_widen!("fingerprint normalize originals no longer denied".into())
+                    }
+                    (false, true) => {
+                        push_narrow!("fingerprint normalize originals now denied".into())
+                    }
+                    _ => {}
+                }
+                // opt_out added = mask removed (widen); opt_in added =
+                // mask added (narrow). path_widening's widen_added
+                // flag carries exactly that distinction.
+                let list = |f: &Map<String, Value>, k: &str| -> Result<Vec<String>> {
+                    match f.get(k) {
+                        None | Some(Value::Null) => Ok(Vec::new()),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(str::to_string).ok_or_else(|| {
+                                    anyhow::anyhow!("fingerprint_mask.{k} must contain strings")
+                                })
+                            })
+                            .collect(),
+                        Some(_) => bail!("fingerprint_mask.{k} must be an array"),
+                    }
+                };
+                let (w, n) = path_widening(
+                    key,
+                    &list(&old_f, "opt_out")?,
+                    &list(&new_f, "opt_out")?,
+                    true,
+                    "fingerprint mask opted out",
+                );
+                widened.extend(w);
+                narrowed.extend(n);
+                let (w, n) = path_widening(
+                    key,
+                    &list(&old_f, "opt_in")?,
+                    &list(&new_f, "opt_in")?,
+                    false,
+                    "fingerprint mask opt-in removed",
+                );
+                widened.extend(w);
+                narrowed.extend(n);
+            }
+        }
         _ => push_changed!("metadata changed".into()),
     }
     Ok(())
@@ -674,6 +741,32 @@ mod tests {
         assert!(fields.contains("target"));
         assert!(fields.contains("advisory_avoid"));
         assert!(fields.contains("future_field"));
+    }
+
+    #[test]
+    fn fingerprint_mask_changes_are_semantic() {
+        let mut masked = base();
+        masked["fingerprint_mask"] = json!({"enabled": true, "opt_out": [], "opt_in": ["drm-edid"]});
+        // Adding the mask narrows.
+        let r = diff_profiles(&base(), &masked).unwrap();
+        assert!(r.ok, "{r:?}");
+        assert!(r.narrowed.iter().any(|c| c.field == "fingerprint_mask"));
+        // Removing it widens.
+        let r = diff_profiles(&masked, &base()).unwrap();
+        assert!(!r.ok);
+        assert!(r.widened.iter().any(|c| c.reason.contains("disabled")));
+        // Opting a mask out / dropping an opt-in / dropping normalize widens.
+        let mut weaker = masked.clone();
+        weaker["fingerprint_mask"] =
+            json!({"enabled": true, "opt_out": ["dmi"], "opt_in": [], "normalize": false});
+        let r = diff_profiles(&masked, &weaker).unwrap();
+        assert!(!r.ok, "{r:?}");
+        assert!(r.widened.iter().any(|c| c.reason.contains("opted out: dmi")));
+        assert!(r.widened.iter().any(|c| c.reason.contains("opt-in removed: drm-edid")));
+        assert!(r.widened.iter().any(|c| c.reason.contains("normalize")));
+        // Reverse narrows and passes strict.
+        let r = diff_profiles(&weaker, &masked).unwrap();
+        assert!(r.ok, "{r:?}");
     }
 
     #[test]

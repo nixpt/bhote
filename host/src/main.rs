@@ -33,6 +33,7 @@ mod snapshot;
 mod input_watch;
 mod resource_watch;
 mod checkpoint;
+mod fingerprint_mask;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -574,6 +575,14 @@ enum Cmd {
         #[command(subcommand)]
         action: CheckpointCmd,
     },
+    /// Fingerprint-mask strict fragment (Wave 3): show the mask set
+    /// with per-mask breakage, or materialize the generic normalize
+    /// files (synthetic machine-id, os-release, resolv.conf, hosts,
+    /// hostname, UTC localtime).
+    FingerprintMask {
+        #[command(subcommand)]
+        cmd: FingerprintMaskCmd,
+    },
     /// Scan files/directories with operator-supplied YARA rules (yara-x);
     /// emits the standard `{ ok, findings }` JSON report. Requires the
     /// `yara` cargo feature.
@@ -618,6 +627,36 @@ enum Cmd {
         /// Exit 1 if any PID crosses a threshold.
         #[arg(long)]
         strict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FingerprintMaskCmd {
+    /// Print the fingerprint-mask fragment JSON (active/inactive
+    /// masks, deny_read, normalize binds, breakage notes).
+    Show {
+        /// Opt an opt-in mask on (repeatable): drm-edid, proc-net,
+        /// net-interfaces, pci-devices.
+        #[arg(long)]
+        opt_in: Vec<String>,
+        /// Opt a default mask out (repeatable), e.g. power-supply
+        /// for a battery widget.
+        #[arg(long)]
+        opt_out: Vec<String>,
+        /// Do not deny the normalize originals.
+        #[arg(long)]
+        no_normalize: bool,
+    },
+    /// Write generic normalize files + manifest.json into a directory
+    /// for a bind-capable launcher. The synthetic machine-id
+    /// persists across calls for the same directory.
+    Materialize {
+        /// App name the synthetic machine-id belongs to.
+        #[arg(long)]
+        app: String,
+        /// Output directory.
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -919,6 +958,10 @@ struct ProfileSpec {
     path_env: String,
     #[serde(default)]
     cgroup: Option<CgroupSpec>,
+    /// Wave 3 fingerprint-mask fragment; absent = unmasked profile,
+    /// behaviour unchanged.
+    #[serde(default)]
+    fingerprint_mask: Option<fingerprint_mask::FingerprintMaskSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1022,6 +1065,11 @@ fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
     }
     egress::validate_profile_egress(&spec.egress_mode, &spec.allow_egress, spec.net_ns)
         .with_context(|| format!("profile {}", path.display()))?;
+    if let Some(mask) = &spec.fingerprint_mask {
+        // Unknown/conflicting mask ids fail at load, not at launch.
+        fingerprint_mask::active_masks(mask)
+            .with_context(|| format!("profile {}", path.display()))?;
+    }
     Ok(spec)
 }
 
@@ -1053,6 +1101,20 @@ fn build_zandbox_profile(
     no_net_ns: bool,
     best_effort: bool,
 ) -> Result<Profile> {
+    if let Some(mask) = &spec.fingerprint_mask {
+        // Fail closed: a masked profile must be enforceable with the
+        // allowlists actually given (see fingerprint_mask module).
+        let mut read_allow: Vec<PathBuf> = spec.allow_read.clone();
+        read_allow.extend(allow_ro.iter().cloned());
+        let mut write_allow: Vec<PathBuf> = spec.allow_write.clone();
+        write_allow.extend(allow_rw.iter().cloned());
+        fingerprint_mask::validate_launch(mask, &read_allow, &write_allow, best_effort)?;
+        if mask.enabled && mask.normalize {
+            eprintln!(
+                "bhote: note: fingerprint_mask normalize originals are denied; generic bind values are not mounted yet (zandbox 0.2.0 has no bind API — see docs/FINGERPRINT-MASK.md)"
+            );
+        }
+    }
     let mut p = Profile::new()
         .strict(!best_effort)
         .user_ns(has_ns(spec, "user"))
@@ -1497,6 +1559,29 @@ fn cmd_wrap(
     fs::write(&rec_path, serde_json::to_string_pretty(&rec)?)?;
     println!("{}", serde_json::to_string(&rec)?);
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_fingerprint_mask(cmd: FingerprintMaskCmd) -> Result<ExitCode> {
+    match cmd {
+        FingerprintMaskCmd::Show { opt_in, opt_out, no_normalize } => {
+            let spec = fingerprint_mask::FingerprintMaskSpec {
+                enabled: true,
+                opt_out,
+                opt_in,
+                normalize: !no_normalize,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&fingerprint_mask::fragment_json(&spec)?)?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        FingerprintMaskCmd::Materialize { app, out } => {
+            let manifest = fingerprint_mask::materialize(&app, &out)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn cmd_verify(
@@ -2615,6 +2700,7 @@ fn main() -> ExitCode {
         } => cmd_safe_exec(mode, protect, protect_env, env_allow, command),
         Cmd::InputWatch { action, allow, json, paths } =>
             input_watch::cmd_input_watch(&action, &paths, &allow, json),
+        Cmd::FingerprintMask { cmd } => cmd_fingerprint_mask(cmd),
         Cmd::SnapshotBaseline {
             dry_run,
             max_age_days,
@@ -2710,6 +2796,36 @@ mod tests {
         )
         .unwrap();
         assert!(build_zandbox_profile(&bad, &[], &[], &[], None, false, false).is_err());
+    }
+
+    #[test]
+    fn masked_profile_requires_allowlist() {
+        let json = r#"{"schema":"bhote.zandbox_profile.v1","min_zandbox_version":"0.2.0","target":"demo-app","net_ns":true,"egress_mode":"isolated","allow_egress":[],"readonly_root":true,"allow_write":[],"deny_read":[],"seccomp":"default","namespaces":["pid","ipc","uts","user","mount","net"],"env_clear":true,"path_env":"/usr/bin:/bin","fingerprint_mask":{"enabled":true}}"#;
+        let spec: ProfileSpec = serde_json::from_str(json).unwrap();
+        // No allowlist: readonly_root cannot subtract masks.
+        assert!(build_zandbox_profile(&spec, &[], &[], &[], None, false, false).is_err());
+        // Covering allowlist re-opens masks.
+        assert!(build_zandbox_profile(
+            &spec,
+            &[],
+            &[],
+            &[PathBuf::from("/sys")],
+            None,
+            false,
+            false
+        )
+        .is_err());
+        // Narrow allowlist builds; unmasked profile is unchanged.
+        assert!(build_zandbox_profile(
+            &spec,
+            &[],
+            &[],
+            &[PathBuf::from("/usr/bin")],
+            None,
+            false,
+            false
+        )
+        .is_ok());
     }
 
     #[test]

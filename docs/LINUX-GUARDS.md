@@ -247,6 +247,13 @@ detected or denied/normalized, not necessarily hard-blocked.
 
 ### Wave 3 — Strict-profile fingerprint mask set
 
+Status: implemented as the `fingerprint_mask` profile fragment +
+`bhote fingerprint-mask show|materialize` (see
+[FINGERPRINT-MASK.md](FINGERPRINT-MASK.md)). Landlock allowlist
+exclusion enforces the masks; normalize bind-mounts/UTS hostname
+wait for a zandbox bind API and the netns half waits for egress
+veth/nft wiring — originals are denied meanwhile, not faked.
+
 - Scope: named `fingerprint-mask` profile fragment: Landlock/
   bind-mask `/proc/driver`, `/proc/net`, `/sys/class/{dmi,drm,
   power_supply,tpm,bluetooth,block}`, `/sys/firmware`,
