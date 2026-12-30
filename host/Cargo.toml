@@ -1,6 +1,6 @@
 [package]
 name = "bhote-host"
-version = "0.30.0"
+version = "0.30.1"
 edition = "2024"
 description = "Fail-closed zandbox (>=0.2.0) launcher and PATH-shim wrapper for bhote"
 license = "MIT OR Apache-2.0"
