@@ -202,6 +202,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "flate2",
+ "libc",
  "noonoo",
  "object 0.41.1",
  "serde",

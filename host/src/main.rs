@@ -14,6 +14,7 @@ mod session;
 #[cfg(feature = "yara")]
 mod yara;
 mod signing;
+mod trap;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -236,6 +237,11 @@ enum Cmd {
         #[arg(long, default_value = "json")]
         format: String,
     },
+    /// Canary traps: plant decoy fingerprint/secret files, alarm on any touch.
+    Trap {
+        #[command(subcommand)]
+        action: TrapCmd,
+    },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
         /// Path to JSON report file (or `-` for stdin).
@@ -398,6 +404,26 @@ enum SessionCmd {
         /// Emit machine-readable JSON rows.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrapCmd {
+    /// Plant decoy machine-id/TPM/env-token/API-key/cookie canaries in a
+    /// new or empty trap directory (refuses non-empty dirs).
+    Plant {
+        /// Trap directory to create/use.
+        dir: PathBuf,
+    },
+    /// Check a trap: NDJSON alarm findings on stdout, exit 1 if triggered.
+    Check {
+        /// Trap directory previously planted.
+        dir: PathBuf,
+    },
+    /// Remove a planted trap's decoys and manifest.
+    Remove {
+        /// Trap directory previously planted.
+        dir: PathBuf,
     },
 }
 
@@ -1249,6 +1275,38 @@ fn cmd_inspect(path: PathBuf, format: String) -> Result<ExitCode> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_trap(action: TrapCmd) -> Result<ExitCode> {
+    match action {
+        TrapCmd::Plant { dir } => {
+            let report = trap::plant(&dir)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        TrapCmd::Check { dir } => {
+            let (trap_id, findings) = trap::check(&dir)?;
+            if findings.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": true, "trap_id": trap_id, "findings": []})
+                );
+                Ok(ExitCode::SUCCESS)
+            } else {
+                // NDJSON: one scanner-shaped finding per line for monitors.
+                for finding in &findings {
+                    println!("{}", serde_json::to_string(finding)?);
+                }
+                Ok(ExitCode::from(1))
+            }
+        }
+        TrapCmd::Remove { dir } => {
+            let out = trap::remove(&dir)?;
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
@@ -1499,6 +1557,7 @@ fn main() -> ExitCode {
             signature,
         } => cmd_verify_manifest(manifest, public_key, signature),
         Cmd::Inspect { path, format } => cmd_inspect(path, format),
+        Cmd::Trap { action } => cmd_trap(action),
         Cmd::Report {
             input,
             format,
