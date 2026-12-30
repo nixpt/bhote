@@ -41,6 +41,7 @@ It works for **any** target app, package, binary bundle, or git diff — not jus
 - **Zero network grant** on every `bhote` capsule (`--net`, `--tcp`, `--process`, `--polyglot`, `--fs` write are never granted).
 - **Read-only confinement** via `crush-run --fs-read-only --fs-root <target> --crypto`.
 - **Inspectable JSON reports:** `{ ok, findings: [{ kind, severity, path, evidence }] }`.
+- **Profile diff gate:** `bhote profile-diff old.json new.json [--json] [--strict]` separates *widened* posture changes (egress allowlist entries, writable/readable paths, removed `deny_read`, capabilities no longer dropped, dropped namespaces, weakened seccomp/readonly/env/network isolation, raised or removed cgroup limits, lower `min_zandbox_version`) from *narrowed* changes and metadata-only diffs; `--strict` exits 1 when anything widened.
 - **Never auto-deletes** files or silently widens permissions.
 
 ## Capsules & Registry Dependencies
@@ -139,6 +140,10 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote report --input /tmp/scan.json \
   --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
+
+# 7. Gate profile changes: flag anything widened (egress, writes, namespaces, limits)
+./host/target/release/bhote profile-diff /tmp/old-profile.json /tmp/new-profile.json --strict
+./host/target/release/bhote profile-diff /tmp/old-profile.json /tmp/new-profile.json --json
 ```
 
 Notes:
