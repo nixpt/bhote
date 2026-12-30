@@ -112,6 +112,7 @@ A sheepdog that only barks isn't enough — `bhote` supports **opt-in, auditable
 - **Wall-clock leash (`bhote run --timeout-ms <ms>`):** sends `SIGKILL` to the sandboxed child on overrun, emits a `timeout_killed` JSON finding, and exits `124`.
 - **SHA-256-pinned shims (`bhote wrap` / `verify --disarm`):** refuses to launch a modified target; `--disarm` quarantines any compromised shim out of `PATH` into a `0o700` vault with mode `0o000`.
 - **Reversible quarantine (`bhote quarantine` / `bhote restore`):** strips all permission bits (`0o000`) and stores a SHA-256-verified `manifest.json` so flagged files can be contained immediately and restored cleanly if needed.
+- **Ed25519-signed manifests (`bhote keygen` / `sign-manifest` / `verify-manifest`):** signs the exact bytes of a quarantine `manifest.json` or wrap record into a non-breaking `<manifest>.sig.json` sidecar (`bhote.signed_manifest.v1`, domain-separated `bhote.manifest.v1\0` prefix), so a tampered manifest — or one re-signed by a different key — fails verification closed. Private keys are hex files created `0o600` (default `~/.local/state/bhote/signing.key`), never printed, and `*.key` is gitignored; keep them out of version control.
 - **CI / install gates (`--strict`):** exits `1` on `scan`, `diff-audit`, `report` (both Crush and Rust) whenever `ok == false` (`high`/`critical` findings).
 
 ## Host Runner & Visual Reports (`host/` — `bhote`)
@@ -141,6 +142,12 @@ crush-run run $LIBS --max-steps 5000000 capsules/profile_emit.crush my-app /tmp/
 ./host/target/release/bhote restore <quarantine-id>
 
 # 6. Render HTML, CSV, SVG, and SARIF 2.1.0 reports (add --font for outlined glyphs, --strict to gate)
+# 6. Sign a quarantine/wrap manifest (Ed25519 sidecar) and verify it later
+./host/target/release/bhote keygen   # ~/.local/state/bhote/signing.{key,pub}
+./host/target/release/bhote sign-manifest ~/.local/state/bhote/quarantine/<id>/manifest.json
+./host/target/release/bhote verify-manifest ~/.local/state/bhote/quarantine/<id>/manifest.json
+
+# 7. Render HTML, CSV, and SVG reports via noonoo (add --font for outlined glyphs, --strict to gate)
 ./host/target/release/bhote report --input /tmp/scan.json \
   --html /tmp/report.html --svg /tmp/report.svg --csv /tmp/report.csv \
   --sarif /tmp/report.sarif \
