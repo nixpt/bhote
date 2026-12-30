@@ -5,6 +5,7 @@ edition = "2024"
 description = "Zero-network declarative host-posture policy engine (process allow/deny, child-guard, port-listen guard)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nixpt/bhote"
+readme = "README.md"
 keywords = ["security", "policy", "posture", "linux", "proc"]
 categories = ["os::linux-apis", "development-tools"]
 

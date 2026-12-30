@@ -5,6 +5,7 @@ edition = "2024"
 description = "Capability-based sentinel that audits and repairs AI-agent permission/settings config across ~/.claude, ~/.cece, and ~/.config/opencode"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nixpt/bhote"
+readme = "README.md"
 keywords = ["security", "audit", "permissions", "agents", "sandbox"]
 categories = ["command-line-utilities", "development-tools"]
 

@@ -5,6 +5,7 @@ edition = "2024"
 description = "Fail-closed zandbox (>=0.2.0) launcher and PATH-shim wrapper for bhote"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nixpt/bhote"
+readme = "README.md"
 keywords = ["security", "sandbox", "zandbox", "guard", "linux"]
 categories = ["command-line-utilities", "os::linux-apis"]
 
