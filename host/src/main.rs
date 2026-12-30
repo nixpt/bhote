@@ -450,6 +450,26 @@ enum Cmd {
         /// Snapper config names (default: home root).
         configs: Vec<String>,
     },
+    /// Scan files/directories with operator-supplied YARA rules (yara-x);
+    /// emits the standard `{ ok, findings }` JSON report. Requires the
+    /// `yara` cargo feature.
+    #[cfg(feature = "yara")]
+    ScanYara {
+        /// YARA rule file, or directory searched recursively for
+        /// `*.yar`/`*.yara` (repeatable).
+        #[arg(long, required = true)]
+        rules: Vec<PathBuf>,
+        /// Per-file scan timeout in seconds.
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Fail with exit code 1 when any high/critical rule matches
+        /// (CI/install gate).
+        #[arg(long)]
+        strict: bool,
+        /// Files or directories to scan (directories are walked recursively).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -495,26 +515,6 @@ enum ExceptionsCmd {
         /// Hostname to scope rules against (defaults to local hostname).
         #[arg(long)]
         host: Option<String>,
-    },
-    /// Scan files/directories with operator-supplied YARA rules (yara-x);
-    /// emits the standard `{ ok, findings }` JSON report. Requires the
-    /// `yara` cargo feature.
-    #[cfg(feature = "yara")]
-    ScanYara {
-        /// YARA rule file, or directory searched recursively for
-        /// `*.yar`/`*.yara` (repeatable).
-        #[arg(long, required = true)]
-        rules: Vec<PathBuf>,
-        /// Per-file scan timeout in seconds.
-        #[arg(long, default_value_t = 30)]
-        timeout_secs: u64,
-        /// Fail with exit code 1 when any high/critical rule matches
-        /// (CI/install gate).
-        #[arg(long)]
-        strict: bool,
-        /// Files or directories to scan (directories are walked recursively).
-        #[arg(required = true)]
-        paths: Vec<PathBuf>,
     },
 }
 
