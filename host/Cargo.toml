@@ -13,6 +13,9 @@ path = "src/main.rs"
 # Optional YARA-X bridge: `bhote scan-yara` over operator-supplied rules.
 # Off by default so the stock binary keeps its minimal dependency set.
 yara = ["dep:yara-x"]
+# Optional eBPF ring-buffer + per-PID policy bridge: `bhote ebpf-watch`.
+# Off by default so the stock binary keeps its minimal dependency set.
+ebpf = ["dep:pid-event-policy", "dep:bpf-ringbuf-drain", "dep:aya", "dep:bytemuck", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
@@ -25,6 +28,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 yara-x = { version = "1.25", optional = true }
+pid-event-policy = { git = "https://github.com/nixpt/pid-event-policy-rs", tag = "v0.1.1", optional = true }
+bpf-ringbuf-drain = { git = "https://github.com/nixpt/bpf-ringbuf-drain-rs", tag = "v0.2.1", optional = true }
+aya = { version = "0.13", optional = true }
+bytemuck = { version = "1.14", features = ["derive"], optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
 libc = "0.2"
 tar = "0.4"
 zandbox = "0.2.0"

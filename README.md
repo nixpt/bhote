@@ -491,3 +491,18 @@ bhote pack --config pack.json --bus /var/lib/bhote/pack-bus.ndjson --watch
 # Bus reads stream line-by-line with caps (100k events, 64 KiB/line);
 # past the cap the read fails loud telling you to rotate the bus.
 ```
+
+## Optional eBPF Ring-Buffer & PID Policy (`--features ebpf`)
+
+Build with `--features ebpf` to enable `bhote ebpf-watch`, which bridges [`bpf-ringbuf-drain`](https://github.com/nixpt/bpf-ringbuf-drain-rs) (`v0.2.1`) and [`pid-event-policy`](https://github.com/nixpt/pid-event-policy-rs) (`v0.1.1`) while keeping the default `bhote` binary dependency set minimal:
+
+```bash
+cargo build --release --manifest-path host/Cargo.toml --features ebpf
+
+# Drain a pinned BPF RingBuf map and emit one-shot NDJSON threshold alerts
+bhote ebpf-watch --map-pin /sys/fs/bpf/bhote_events --fault-threshold 1000 --read-mb 64 --strict
+
+# Offline / piped NDJSON evaluation (no BPF map required)
+printf '{"pid":42,"kind":"fault","value":1000}\n' | bhote ebpf-watch --eval - --fault-threshold 1000 --strict
+```
+

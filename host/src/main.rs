@@ -20,6 +20,8 @@ mod report;
 mod session;
 #[cfg(feature = "yara")]
 mod yara;
+#[cfg(feature = "ebpf")]
+mod ebpf;
 mod signing;
 mod trap;
 mod destructive;
@@ -495,6 +497,31 @@ enum Cmd {
         /// Files or directories to scan (directories are walked recursively).
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Watch a pinned BPF ring buffer (via `bpf-ringbuf-drain`) and apply
+    /// one-shot per-PID thresholds (via `pid-event-policy`), or evaluate
+    /// NDJSON PID events offline with `--eval`. Requires the `ebpf` feature.
+    #[cfg(feature = "ebpf")]
+    EbpfWatch {
+        /// Pinned BPF RingBuf map path (e.g. /sys/fs/bpf/bhote_events).
+        #[arg(long)]
+        map_pin: Option<PathBuf>,
+        /// Evaluate NDJSON PID events (`{"pid":u32,"kind":"fault|read|write","value":u64}`)
+        /// from a file or `-` for stdin instead of opening a BPF map.
+        #[arg(long)]
+        eval: Option<String>,
+        /// Page-fault count threshold for one-shot PID promotion.
+        #[arg(long, default_value_t = 1000)]
+        fault_threshold: u64,
+        /// Read-byte threshold in MiB for one-shot PID promotion.
+        #[arg(long, default_value_t = 64)]
+        read_mb: u64,
+        /// Stop watching after this many seconds (omit to run until killed).
+        #[arg(long)]
+        duration_secs: Option<u64>,
+        /// Exit 1 if any PID crosses a threshold.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -2298,6 +2325,32 @@ fn main() -> ExitCode {
             log_file,
             configs,
         } => cmd_snapshot_baseline(dry_run, max_age_days, snapper_bin, log_file, configs),
+        #[cfg(feature = "ebpf")]
+        Cmd::EbpfWatch {
+            map_pin,
+            eval,
+            fault_threshold,
+            read_mb,
+            duration_secs,
+            strict,
+        } => {
+            let read_bytes = read_mb.saturating_mul(1024 * 1024);
+            match (map_pin, eval) {
+                (_, Some(input)) => {
+                    ebpf::eval_ndjson(&input, fault_threshold, read_bytes, strict)
+                }
+                (Some(pin), None) => ebpf::watch_pinned_ringbuf(
+                    &pin,
+                    fault_threshold,
+                    read_bytes,
+                    duration_secs,
+                    strict,
+                ),
+                (None, None) => Err(anyhow::anyhow!(
+                    "ebpf-watch requires either --map-pin <path> or --eval <file|->"
+                )),
+            }
+        }
     };
     match res {
         Ok(code) => code,
