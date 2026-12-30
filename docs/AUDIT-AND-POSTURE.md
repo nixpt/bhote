@@ -5,6 +5,7 @@
 - `bhote-agent-audit` -> `bhote agent-audit`
 - `bhote-secrets` -> `bhote scan-secrets`
 - `bhote-posture` -> `bhote posture`
+- `bhote-observe` -> `bhote observe`
 
 All three crates are standalone Rust libraries (MIT OR Apache-2.0) with no outbound network calls and no private dependencies.
 

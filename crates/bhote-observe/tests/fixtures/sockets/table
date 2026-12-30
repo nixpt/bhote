@@ -1,0 +1,8 @@
+# Fixture kernel socket table for OBS (per-process network observation).
+# Fields: protocol local remote state inode
+# inode 5000 -> fd symlink under tests/fixtures/proc/100/fd/ (browser scope)
+# inode 5001 -> fd symlink under tests/fixtures/proc/200/fd/ (sshd.service)
+# inode 5002 -> no fd symlink anywhere: owner must stay None
+tcp 10.0.0.5:443 93.184.216.34:80 established 5000
+tcp6 [::1]:8080 [::]:0 listening 5001
+udp 0.0.0.0:5353 0.0.0.0:0 other 5002

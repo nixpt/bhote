@@ -1,0 +1,7 @@
+rchar: 2048
+wchar: 4096
+syscr: 5
+syscw: 7
+read_bytes: 1024
+write_bytes: 2048
+cancelled_write_bytes: 0

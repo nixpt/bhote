@@ -64,6 +64,7 @@ jobs:
             crates/bhote-agent-audit/Cargo.toml \
             crates/bhote-secrets/Cargo.toml \
             crates/bhote-posture/Cargo.toml \
+            crates/bhote-observe/Cargo.toml \
             host/Cargo.toml; do
             cargo publish --manifest-path "$manifest" || echo "skip/already-published: $manifest"
           done

@@ -45,3 +45,4 @@ regex = "1"
 bhote-agent-audit = { version = "0.1.0", path = "../crates/bhote-agent-audit" }
 bhote-secrets = { version = "0.1.0", path = "../crates/bhote-secrets" }
 bhote-posture = { version = "0.1.0", path = "../crates/bhote-posture" }
+bhote-observe = { version = "0.1.0", path = "../crates/bhote-observe" }

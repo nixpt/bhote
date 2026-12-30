@@ -249,6 +249,7 @@ dependencies = [
  "anyhow",
  "aya",
  "bhote-agent-audit",
+ "bhote-observe",
  "bhote-posture",
  "bhote-secrets",
  "bpf-ringbuf-drain",
@@ -269,6 +270,13 @@ dependencies = [
  "tokio",
  "yara-x",
  "zandbox",
+]
+
+[[package]]
+name = "bhote-observe"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -197,3 +197,58 @@ pub fn cmd_posture(policy_dir: PathBuf, json: bool, strict: bool) -> Result<Exit
         Ok(ExitCode::SUCCESS)
     }
 }
+
+pub fn cmd_observe(proc_root: PathBuf, json: bool, strict: bool) -> Result<ExitCode> {
+    let source = bhote_observe::FsProcSource::new(&proc_root);
+    let (tree, stats) = bhote_observe::build_tree_with_stats(&source)?;
+    let findings = bhote_observe::verify(&tree, bhote_observe::EbpfProbeStatus::Inactive);
+    let rollups = bhote_observe::compute_rollup(&tree);
+    let activities = bhote_observe::group_activities(&rollups);
+
+    let non_info = findings
+        .iter()
+        .filter(|f| !matches!(f.severity, bhote_observe::FindingSeverity::Info))
+        .count();
+
+    if json {
+        let finding_rows: Vec<_> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "severity": format!("{:?}", f.severity).to_lowercase(),
+                    "confidence": format!("{:?}", f.confidence).to_lowercase(),
+                    "reason": f.reason,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": non_info == 0,
+                "proc_root": proc_root,
+                "processes": tree.processes.len(),
+                "activities": activities.len(),
+                "skipped_stat": stats.skipped_stat,
+                "findings_count": findings.len(),
+                "findings": finding_rows,
+            }))?
+        );
+    } else {
+        println!(
+            "observe: {} process(es), {} activit(ies), {} verification finding(s) (skipped {})",
+            tree.processes.len(),
+            activities.len(),
+            findings.len(),
+            stats.skipped_stat
+        );
+        for f in &findings {
+            println!("  [{:?}] {}", f.severity, f.reason);
+        }
+    }
+
+    if strict && non_info > 0 {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}

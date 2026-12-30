@@ -761,6 +761,19 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// Ownership-aware Linux process-tree observation and cross-source
+    /// verification (procfs vs cgroups/activities).
+    Observe {
+        /// Procfs root to inspect (defaults to `/proc`).
+        #[arg(long, default_value = "/proc")]
+        proc_root: PathBuf,
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 if any warning or critical verification finding is detected.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3020,6 +3033,11 @@ fn main() -> ExitCode {
             json,
             strict,
         } => ported::cmd_posture(policy_dir, json, strict),
+        Cmd::Observe {
+            proc_root,
+            json,
+            strict,
+        } => ported::cmd_observe(proc_root, json, strict),
     };
     match res {
         Ok(code) => code,

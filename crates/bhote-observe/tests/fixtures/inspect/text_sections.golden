@@ -1,0 +1,16 @@
+Process tree:
+1 (systemd) [/init.scope] rss=1024kB cpu=165
+  100 (bash) [/user.slice/user-1000.slice/session-1.scope] rss=2048kB cpu=60
+    101 (cargo) [/user.slice/user-1000.slice/session-1.scope] rss=8192kB cpu=700
+      102 (rustc) [/user.slice/user-1000.slice/session-1.scope] rss=65536kB cpu=3800
+    103 ((sd-pam)) [/user.slice/user-1000.slice/session-1.scope] rss=512kB cpu=7
+  200 (sshd) [/system.slice/sshd.service] rss=4096kB cpu=25
+
+Per-cgroup rollup:
+CGROUP                                              PROCS     RSS (kB)    CPU (ticks)
+/init.scope                                             1         1024            165
+/system.slice/sshd.service                              1         4096             25
+/user.slice/user-1000.slice/session-1.scope             4        76288           4567
+
+Verification findings (1):
+  [info] eBPF exec checks skipped — source state Unavailable { reason: "eBPF exec probe inactive (feature off, stub, or attach failed)" }; procfs/cgroup checks still ran

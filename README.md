@@ -83,6 +83,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `agent-audit` | Audit & losslessly repair AI-agent permission configs (`~/.claude`, `~/.cece`, `~/.config/opencode`) |
 | `scan-secrets` | Zero-network secrets scanner (`BH-SEC-*`) and `.gitignore`-tracked VCS hygiene check (`--vcs`) |
 | `posture` | Evaluate declarative TOML/JSON host-posture rules (`process_allowlist`/`denylist`, `child_guard`, `network_guard`) |
+| `observe` | Ownership-aware Linux process-tree observation and cross-source verification (`procfs` vs cgroups) |
 
 Capsule entrypoints (`scan`, `diff-audit`, `profile_emit`, `report`) are
 listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies).
@@ -599,3 +600,4 @@ Three standalone zero-network crates live under `crates/` and are wired into the
 - `crates/bhote-agent-audit` (`bhote agent-audit [--fix] [--json]`): audits and losslessly repairs AI-agent permission configs (`~/.claude`, `~/.cece`, `~/.config/opencode`).
 - `crates/bhote-secrets` (`bhote scan-secrets [--vcs] [--json] [--strict] [PATH]`): regex secrets scanner (`BH-SEC-*`) with redacted evidence and `.gitignore`-tracked VCS hygiene audit (`BH-VCS-001`).
 - `crates/bhote-posture` (`bhote posture [--policy-dir policies] [--json] [--strict]`): declarative TOML/JSON host-posture evaluator (`process_allowlist`, `process_denylist`, `child_guard`, `network_guard`) over `/proc`.
+- `crates/bhote-observe` (`bhote observe [--proc-root /proc] [--json] [--strict]`): `libc`-only Linux process-tree, owner-resolution, socket-inode, and cross-source verification engine.
