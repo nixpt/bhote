@@ -84,16 +84,90 @@ fn entropy_x100(b) {
     return math.round(h * 100.0);
 }
 
-fn scan_text_patterns(findings, rel, text) {
+// Linux fingerprint-source pattern pack: general identity sources any
+// program can read. One source alone is usually innocent; the sweep
+// (many distinct sources in one bundle) is the signal, so scan_root
+// reports fingerprint_sweep_count + fingerprint_sources alongside the
+// per-source findings. Mirrors host/src/fingerprint.rs (parity-tested
+// there); keep both tables in step. Weights: stable hardware IDs
+// above category fields (distro, locale, ...).
+fn fingerprint_sources_table() {
+    let t = [];
+    t.push({"id": "machine_id", "severity": "high", "weight": 25, "needles": ["/etc/machine-id", "dbus/machine-id"]});
+    t.push({"id": "dmi", "severity": "high", "weight": 20, "needles": ["/sys/class/dmi", "class/dmi", "dmidecode", "product_uuid", "product_serial", "board_serial"]});
+    t.push({"id": "tpm", "severity": "high", "weight": 25, "needles": ["/sys/class/tpm", "class/tpm", "tpm_version", "/dev/tpm", "tpm2_"]});
+    t.push({"id": "gpu_uuid", "severity": "high", "weight": 25, "needles": ["driver/nvidia/gpus", "driver/nvidia", "nvidia/gpus"]});
+    t.push({"id": "display_edid", "severity": "high", "weight": 20, "needles": ["class/drm", "edid"]});
+    t.push({"id": "mac_address", "severity": "high", "weight": 20, "needles": ["class/net", "getifaddrs"]});
+    t.push({"id": "battery", "severity": "medium", "weight": 15, "needles": ["class/power_supply", "power_supply"]});
+    t.push({"id": "luks_uuid", "severity": "high", "weight": 20, "needles": ["dm/uuid", "cryptsetup"]});
+    t.push({"id": "boot_id", "severity": "medium", "weight": 15, "needles": ["random/boot_id", "boot_id"]});
+    t.push({"id": "efivars", "severity": "medium", "weight": 15, "needles": ["efivars", "firmware/efi"]});
+    t.push({"id": "acpi_tables", "severity": "medium", "weight": 15, "needles": ["firmware/acpi"]});
+    t.push({"id": "block_device", "severity": "medium", "weight": 10, "needles": ["class/block"]});
+    t.push({"id": "pci_devices", "severity": "medium", "weight": 10, "needles": ["bus/pci", "lspci"]});
+    t.push({"id": "bluetooth", "severity": "medium", "weight": 10, "needles": ["class/bluetooth"]});
+    t.push({"id": "keyring", "severity": "medium", "weight": 10, "needles": ["org.freedesktop.secrets", "gnome-keyring", "safestorage", "kwallet"]});
+    t.push({"id": "anti_debug", "severity": "medium", "weight": 15, "needles": ["tracerpid"]});
+    t.push({"id": "proc_maps", "severity": "medium", "weight": 10, "needles": ["dl_iterate_phdr", "self/maps"]});
+    t.push({"id": "input_activity", "severity": "medium", "weight": 15, "needles": ["before-input-event", "powermonitor", "input-event"]});
+    t.push({"id": "container_probe", "severity": "medium", "weight": 10, "needles": [".containerenv", "flatpak-info", ".dockerenv"]});
+    t.push({"id": "cgroup_probe", "severity": "medium", "weight": 10, "needles": ["self/cgroup", "/proc/1/cgroup"]});
+    t.push({"id": "hypervisor_probe", "severity": "medium", "weight": 10, "needles": ["/dev/kvm"]});
+    t.push({"id": "net_tcp", "severity": "medium", "weight": 10, "needles": ["proc/net/tcp"]});
+    t.push({"id": "net_arp", "severity": "medium", "weight": 15, "needles": ["proc/net/arp"]});
+    t.push({"id": "hosts_file", "severity": "medium", "weight": 10, "needles": ["/etc/hosts"]});
+    t.push({"id": "ssh_env", "severity": "medium", "weight": 10, "needles": ["ssh_connection", "ssh_client", "ssh_tty"]});
+    t.push({"id": "devtools_probe", "severity": "medium", "weight": 10, "needles": ["node_options", "--inspect"]});
+    t.push({"id": "kernel_lockdown", "severity": "medium", "weight": 10, "needles": ["security/lockdown"]});
+    t.push({"id": "kernel_taint", "severity": "medium", "weight": 10, "needles": ["kernel/tainted"]});
+    t.push({"id": "username", "severity": "low", "weight": 5, "needles": ["getpwuid", "userinfo"]});
+    t.push({"id": "os_release", "severity": "low", "weight": 5, "needles": ["/etc/os-release", "os-release"]});
+    t.push({"id": "kernel_release", "severity": "low", "weight": 5, "needles": ["kernel/osrelease", "osrelease"]});
+    t.push({"id": "uptime", "severity": "low", "weight": 5, "needles": ["/proc/uptime"]});
+    t.push({"id": "cpuinfo", "severity": "low", "weight": 5, "needles": ["/proc/cpuinfo", "cpuinfo"]});
+    t.push({"id": "meminfo", "severity": "low", "weight": 5, "needles": ["/proc/meminfo", "memtotal"]});
+    t.push({"id": "hostname", "severity": "low", "weight": 5, "needles": ["kernel/hostname", "/etc/hostname", "gethostname"]});
+    t.push({"id": "resolv_conf", "severity": "low", "weight": 5, "needles": ["resolv.conf"]});
+    t.push({"id": "localtime", "severity": "low", "weight": 5, "needles": ["/etc/localtime", "zoneinfo"]});
+    t.push({"id": "session_env", "severity": "low", "weight": 5, "needles": ["xdg_current_desktop", "xdg_session_type", "desktop_session"]});
+    t.push({"id": "locale_env", "severity": "low", "weight": 5, "needles": ["resolvedoptions", "lc_messages", "lc_all"]});
+    t.push({"id": "proxy_env", "severity": "low", "weight": 5, "needles": ["https_proxy", "http_proxy", "all_proxy"]});
+    t.push({"id": "gpu_driver", "severity": "low", "weight": 5, "needles": ["module/nvidia/version"]});
+    t.push({"id": "wsl_probe", "severity": "low", "weight": 5, "needles": ["binfmt_misc/wsl", "wslinterop"]});
+    return t;
+}
+
+fn list_contains(xs, v) {
+    let i = 0;
+    while i < len(xs) {
+        if xs[i] == v { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn scan_text_patterns(findings, sources_seen, table, rel, text) {
     let lt = str.to_lower(text);
-    if str.contains(lt, "/etc/machine-id") || str.contains(lt, "dbus/machine-id") {
-        findings = add_finding(findings, "fingerprint_machine_id", "high", rel, "references machine-id path");
-    }
-    if str.contains(lt, "/sys/class/dmi") || str.contains(lt, "dmidecode") || str.contains(lt, "product_uuid") {
-        findings = add_finding(findings, "fingerprint_dmi", "high", rel, "references DMI/hardware serial API");
-    }
-    if str.contains(lt, "/dev/tpm") || str.contains(lt, "tpm2_") {
-        findings = add_finding(findings, "fingerprint_tpm", "high", rel, "references TPM device");
+    let si = 0;
+    while si < len(table) {
+        let source = table[si];
+        let needles = source["needles"];
+        let ni = 0;
+        let matched = "";
+        while ni < len(needles) {
+            if matched == "" && str.contains(lt, needles[ni]) {
+                matched = needles[ni];
+            }
+            ni = ni + 1;
+        }
+        if matched != "" {
+            findings = add_finding(findings, "fingerprint_" + source["id"], source["severity"], rel, "references fingerprint source " + source["id"] + " (`" + matched + "`)");
+            if !list_contains(sources_seen, source["id"]) {
+                sources_seen.push(source["id"]);
+            }
+        }
+        si = si + 1;
     }
     if str.contains(lt, "keylogger") || str.contains(lt, "evdev") || str.contains(lt, "xinput") || str.contains(lt, "cgeventtap") || str.contains(lt, "getasynckeystate") {
         findings = add_finding(findings, "input_hook", "high", rel, "references low-level input/keystroke hook");
@@ -140,6 +214,8 @@ pub fn scan_root(root_dir) {
     let files = collect_files(root_dir, []);
     let inventory = [];
     let findings = [];
+    let table = fingerprint_sources_table();
+    let sources_seen = [];
     let max_bytes = 262144;
 
     let i = 0;
@@ -177,7 +253,7 @@ pub fn scan_root(root_dir) {
             }
             if text_like && !is_elf && !is_pe && !is_zip && !is_png {
                 let txt = fs.read(rel);
-                findings = scan_text_patterns(findings, rel, txt);
+                findings = scan_text_patterns(findings, sources_seen, table, rel, txt);
             }
         } else {
             findings = add_finding(findings, "oversized_skipped", "low", rel, "exceeded " + conv.to_str(max_bytes) + " byte inline limit");
@@ -197,7 +273,20 @@ pub fn scan_root(root_dir) {
         }
         j = j + 1;
     }
-    return {"ok": ok, "files_scanned": len(inventory), "finding_count": len(findings), "findings": findings, "inventory": inventory};
+    // Distinct sources in table order, plus their total weight: the
+    // sweep count feeds the same-named classify signal, and SARIF /
+    // text reports surface it from these fields.
+    let fingerprint_sources = [];
+    let fingerprint_sweep_weight = 0;
+    let ti = 0;
+    while ti < len(table) {
+        if list_contains(sources_seen, table[ti]["id"]) {
+            fingerprint_sources.push(table[ti]["id"]);
+            fingerprint_sweep_weight = fingerprint_sweep_weight + table[ti]["weight"];
+        }
+        ti = ti + 1;
+    }
+    return {"ok": ok, "files_scanned": len(inventory), "finding_count": len(findings), "fingerprint_sweep_count": len(fingerprint_sources), "fingerprint_sources": fingerprint_sources, "fingerprint_sweep_weight": fingerprint_sweep_weight, "findings": findings, "inventory": inventory};
 }
 
 pub fn run_cli(args) {

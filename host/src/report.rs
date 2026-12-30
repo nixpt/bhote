@@ -62,11 +62,36 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Fingerprint sweep summary from a scanner/gate report, when the
+/// producer emitted one: `(count, sources)`. Absent on older reports.
+fn fingerprint_sweep(val: &Value) -> Option<(u64, Vec<String>)> {
+    let count = val.get("fingerprint_sweep_count")?.as_u64()?;
+    let sources = val
+        .get("fingerprint_sources")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((count, sources))
+}
+
 pub fn render_text(val: &Value) -> String {
     let ok = report_ok(val);
     let list = findings(val);
     let status = if ok { "PASS" } else { "FAIL" };
     let mut out = format!("bhote report: {status} ({} findings)\n", list.len());
+    if let Some((count, sources)) = fingerprint_sweep(val)
+        && count > 0
+    {
+        out.push_str(&format!(
+            "  fingerprint sweep: {count} distinct source{} ({})\n",
+            if count == 1 { "" } else { "s" },
+            sources.join(", ")
+        ));
+    }
     for f in list {
         out.push_str(&format!(
             "  [{}] {}  {}  — {}\n",
@@ -212,23 +237,33 @@ pub fn render_sarif(val: &Value) -> String {
         results.push(result);
     }
     let rules: Vec<Value> = rules.into_values().collect();
+    let mut run = json!({
+        "tool": {
+            "driver": {
+                "name": "bhote",
+                "informationUri": "https://github.com/nixpt/bhote",
+                "rules": rules
+            }
+        },
+        "invocations": [{
+            "executionSuccessful": ok,
+            "exitCode": if ok { 0 } else { 1 }
+        }],
+        "results": results
+    });
+    // Per-source findings already become SARIF rules above; the sweep
+    // summary rides as run properties so code-scanning consumers see
+    // the distinct-source count without recounting findings.
+    if let Some((count, sources)) = fingerprint_sweep(val) {
+        run["properties"] = json!({
+            "fingerprint_sweep_count": count,
+            "fingerprint_sources": sources
+        });
+    }
     let doc = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "bhote",
-                    "informationUri": "https://github.com/nixpt/bhote",
-                    "rules": rules
-                }
-            },
-            "invocations": [{
-                "executionSuccessful": ok,
-                "exitCode": if ok { 0 } else { 1 }
-            }],
-            "results": results
-        }]
+        "runs": [run]
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
@@ -361,5 +396,30 @@ mod tests {
         let doc: Value = serde_json::from_str(&render_sarif(&json!({"ok": true, "findings": []}))).unwrap();
         assert_eq!(doc["runs"][0]["results"].as_array().unwrap().len(), 0);
         assert_eq!(doc["runs"][0]["invocations"][0]["executionSuccessful"], true);
+    }
+
+    #[test]
+    fn sarif_and_text_carry_fingerprint_sweep() {
+        let val = json!({
+            "ok": false,
+            "fingerprint_sweep_count": 2,
+            "fingerprint_sources": ["machine_id", "display_edid"],
+            "findings": [
+                {"severity": "high", "kind": "fingerprint_machine_id", "path": "a.js", "evidence": "machine ID"},
+                {"severity": "high", "kind": "fingerprint_display_edid", "path": "a.js", "evidence": "EDID"}
+            ]
+        });
+        let doc: Value = serde_json::from_str(&render_sarif(&val)).unwrap();
+        let run = &doc["runs"][0];
+        assert_eq!(run["properties"]["fingerprint_sweep_count"], 2);
+        assert_eq!(run["properties"]["fingerprint_sources"][1], "display_edid");
+        assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 2);
+        let text = render_text(&val);
+        assert!(text.contains("fingerprint sweep: 2 distinct sources (machine_id, display_edid)"), "{text}");
+        // Older reports without the fields render unchanged.
+        let bare = json!({"ok": true, "findings": []});
+        let doc: Value = serde_json::from_str(&render_sarif(&bare)).unwrap();
+        assert!(doc["runs"][0].get("properties").is_none());
+        assert!(!render_text(&bare).contains("fingerprint sweep"));
     }
 }

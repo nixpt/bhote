@@ -122,6 +122,11 @@ pub struct Verdict {
     pub artifact_kind: String,
     pub sha256: String,
     pub files_scanned: usize,
+    /// Distinct Linux fingerprint sources referenced anywhere in the
+    /// artifact (see `fingerprint.rs`); same field name the access
+    /// classifier consumes as its sweep signal.
+    pub fingerprint_sweep_count: usize,
+    pub fingerprint_sources: Vec<String>,
     pub score: u32,
     pub classification: String,
     pub verdict: String,
@@ -179,11 +184,11 @@ fn entropy(bytes: &[u8]) -> f64 {
         .sum()
 }
 
+/// Non-fingerprint indicators. Fingerprint sources live in
+/// `fingerprint::SOURCES` (one finding per distinct source per entry,
+/// kind `fingerprint_<id>`).
 const INDICATORS: &[(&str, &str, &str, u32)] = &[
     // (needle, kind, severity, points)
-    ("/etc/machine-id", "fingerprint_api", "high", 25),
-    ("/dev/tpm", "fingerprint_api", "high", 25),
-    ("/sys/class/dmi", "fingerprint_api", "high", 20),
     ("/etc/shadow", "credential_access", "critical", 40),
     (".ssh/id_", "credential_access", "critical", 40),
     ("eval(atob(", "obfuscated_exec", "high", 30),
@@ -198,6 +203,24 @@ const INDICATORS: &[(&str, &str, &str, u32)] = &[
 
 fn scan_entry(entry: &Entry, findings: &mut Vec<Finding>) {
     let text = String::from_utf8_lossy(&entry.bytes);
+    for hit in crate::fingerprint::scan_text(&text) {
+        findings.push(Finding {
+            kind: format!("fingerprint_{}", hit.source.id),
+            severity: hit.source.severity.to_string(),
+            path: entry.name.clone(),
+            evidence: format!(
+                "references {} fingerprint source (`{}`){}",
+                hit.source.label,
+                hit.needle,
+                if hit.source.stable_id {
+                    " — stable hardware ID"
+                } else {
+                    ""
+                }
+            ),
+            points: hit.source.weight,
+        });
+    }
     for (needle, kind, severity, points) in INDICATORS {
         if text.contains(needle) {
             findings.push(Finding {
@@ -667,19 +690,36 @@ fn gate_with_limits(
     if let Some(f) = budget.truncation_finding(path) {
         findings.push(f);
     }
-    // Fingerprint sweep: several distinct fingerprint indicators together
-    // score extra, mirroring the classifier's sweep signal.
-    let fp = findings
-        .iter()
-        .filter(|f| f.kind == "fingerprint_api")
-        .count();
-    if fp >= 2 {
+    // Fingerprint sweep: distinct identity sources referenced by one
+    // artifact score extra, mirroring the classifier's sweep tiers
+    // (2-4 sources +10, 5+ +25). Distinct, not per-file: the same
+    // source in ten files is still one source. The count and list
+    // ride the verdict as `fingerprint_sweep_count` /
+    // `fingerprint_sources`, the field names classify consumes.
+    let fingerprint_sources: Vec<String> = crate::fingerprint::distinct_source_ids(
+        findings
+            .iter()
+            .filter_map(|f| f.kind.strip_prefix("fingerprint_")),
+    )
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let fingerprint_sweep_count = fingerprint_sources.len();
+    if fingerprint_sweep_count >= 2 {
         findings.push(Finding {
             kind: "fingerprint_sweep".into(),
-            severity: "high".into(),
+            severity: if fingerprint_sweep_count >= 5 {
+                "high"
+            } else {
+                "medium"
+            }
+            .into(),
             path: path.display().to_string(),
-            evidence: format!("{fp} fingerprint indicators in one artifact"),
-            points: 25,
+            evidence: format!(
+                "{fingerprint_sweep_count} distinct fingerprint sources in one artifact: {}",
+                fingerprint_sources.join(", ")
+            ),
+            points: crate::fingerprint::sweep_points(fingerprint_sweep_count),
         });
     }
 
@@ -730,6 +770,8 @@ fn gate_with_limits(
         artifact_kind: kind,
         sha256: sha,
         files_scanned: entries.len(),
+        fingerprint_sweep_count,
+        fingerprint_sources,
         score,
         classification: classification.into(),
         verdict: verdict.into(),
@@ -770,7 +812,7 @@ mod tests {
         .unwrap();
         let v = gate(&base, None).unwrap();
         assert_eq!(v.verdict, "block", "score {}", v.score);
-        assert!(v.findings.iter().any(|f| f.kind == "fingerprint_api"));
+        assert!(v.findings.iter().any(|f| f.kind == "fingerprint_machine_id"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1040,6 +1082,58 @@ mod tests {
             v.findings
         );
         assert_eq!(v.verdict, "warn", "score {}", v.score);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_fixture_sweep_is_twelve() {
+        // Shared synthetic bundle (also scanned by test.sh via the
+        // Crush scanner): exactly 12 distinct sources.
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/fingerprint_bundle"
+        ));
+        let v = gate(dir, None).unwrap();
+        assert_eq!(v.fingerprint_sweep_count, 12, "{:?}", v.fingerprint_sources);
+        assert_eq!(v.fingerprint_sources.len(), 12);
+        assert!(v.fingerprint_sources.iter().any(|s| s == "gpu_uuid"));
+        assert!(v.fingerprint_sources.iter().any(|s| s == "display_edid"));
+        let sweep = v
+            .findings
+            .iter()
+            .find(|f| f.kind == "fingerprint_sweep")
+            .expect("sweep finding");
+        assert_eq!(sweep.points, 25);
+        assert_eq!(v.verdict, "block", "score {}", v.score);
+    }
+
+    #[test]
+    fn single_category_source_is_not_a_sweep() {
+        // One low-weight category read (distro) is usually innocent:
+        // no sweep finding, no warn on its own.
+        let base = tmp("osrelease");
+        fs::write(
+            base.join("app.js"),
+            "const os = require('fs').readFileSync('/etc/os-release', 'utf8');\n",
+        )
+        .unwrap();
+        let v = gate(&base, None).unwrap();
+        assert_eq!(v.fingerprint_sweep_count, 1);
+        assert_eq!(v.fingerprint_sources, vec!["os_release".to_string()]);
+        assert!(!v.findings.iter().any(|f| f.kind == "fingerprint_sweep"));
+        assert_eq!(v.verdict, "allow", "score {}", v.score);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_source_in_many_files_counts_once() {
+        let base = tmp("repeat");
+        for name in ["a.js", "b.js", "c.js"] {
+            fs::write(base.join(name), "read('/etc/machine-id');\n").unwrap();
+        }
+        let v = gate(&base, None).unwrap();
+        assert_eq!(v.fingerprint_sweep_count, 1, "{:?}", v.fingerprint_sources);
+        assert!(!v.findings.iter().any(|f| f.kind == "fingerprint_sweep"));
         let _ = fs::remove_dir_all(&base);
     }
 }

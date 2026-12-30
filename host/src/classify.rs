@@ -53,7 +53,12 @@ pub fn classify(ev: &AccessEvent) -> Verdict {
         reasons.push(format!("{why} ({pts:+})"));
     };
     if ev.canary_hit { add(90, "canary decoy accessed: no genuine reader", &mut reasons); }
-    let sensitive = ["machine-id", "tpm", "dmi", "serial", "cookie", "token", "key"]
+    // Stable fingerprint sources (fingerprint.rs pack) plus secret
+    // material. Category fields (os-release, locale) are deliberately
+    // absent: they only matter via the sweep count.
+    let sensitive = ["machine-id", "tpm", "dmi", "serial", "cookie", "token", "key",
+        "boot_id", "edid", "power_supply", "efivars", "dm/uuid", "class/net",
+        "driver/nvidia", "lockdown", "tracerpid"]
         .iter().any(|s| ev.resource.to_lowercase().contains(s));
     let declared = !ev.declared_caps.is_empty() || !ev.declared_purpose.is_empty();
     if sensitive && !declared { add(25, "sensitive resource, nothing declared", &mut reasons); }
@@ -172,5 +177,17 @@ mod tests {
             r#"{"schema":"bhote.access_event.v1","canary_hitt":true}"#).is_err());
         // Missing schema: required field.
         assert!(serde_json::from_str::<AccessEvent>(r#"{"process":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn new_stable_sources_are_sensitive() {
+        // EDID read, nothing declared, lineage known: sensitive (+25)
+        // alone lands suspicious once egress is added (+30).
+        let v = classify(&ev(r#"{"process":"app","resource":"/sys/class/drm/card0/edid","egress_after":true,"lineage_known":true}"#));
+        assert_eq!(v.classification, "suspicious", "{:?}", v.reasons);
+        // Category field alone is not sensitive.
+        let v = classify(&ev(r#"{"process":"app","resource":"/etc/os-release","lineage_known":true}"#));
+        assert_eq!(v.classification, "genuine", "{:?}", v.reasons);
+        assert_eq!(v.score, 0);
     }
 }

@@ -15,14 +15,22 @@ Artifacts: `.tar`, `.tar.gz`/`.tgz`, `.AppImage`, ELF/loose binary, or a
 directory. Output is NDJSON: one finding per line, then a final
 `bhote.gate.v1` verdict line with artifact SHA-256 (directory digest =
 hash of sorted `relpath + per-file hash` lines), files scanned, score,
-classification, and signature status.
+classification, signature status, and the fingerprint sweep summary
+(`fingerprint_sweep_count` + `fingerprint_sources`).
 
 ## Scoring
 
 Same thresholds as the access classifier: score < 30 `genuine`/`allow`
 (exit 0), 30–69 `suspicious`/`warn` (exit 2), ≥ 70 `malicious`/`block`
-(exit 1). Signals: fingerprint APIs (`/etc/machine-id`, `/dev/tpm`,
-DMI) with a sweep bonus, credential access (`/etc/shadow`, ssh keys),
+(exit 1). Signals: the 42-source Linux fingerprint pack
+(`host/src/fingerprint.rs`: machine/boot IDs, DMI, TPM, GPU UUID,
+display EDID, battery/MAC/LUKS identifiers, EFI/ACPI, lockdown/taint,
+container/VM/anti-debug probing, session/locale/proxy environment,
+…), one `fingerprint_<source>` finding per distinct source per file,
+weighted with stable hardware IDs (15–25) above category fields
+(5), plus a distinct-source sweep bonus mirroring the classifier
+tiers (2–4 sources +10, 5+ +25; a single source scores only its own
+weight). Also credential access (`/etc/shadow`, ssh keys),
 obfuscated exec, pipe-to-shell, injection (`LD_PRELOAD`), hidden ELF
 under script/media extensions, setuid, world-writable executables,
 archive path traversal, high-entropy blobs, canary hits.

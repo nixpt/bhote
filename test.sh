@@ -66,13 +66,19 @@ python3 -c 'import json; d=json.load(open("/tmp/bhote_diff_ok.json")); assert d[
 echo ""
 echo "=== 4. scan.crush (fs-read-only + crypto, uses glob + path + --strict) ==="
 "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/sample_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" < /dev/null | tee /tmp/bhote_scan.json
-python3 -c 'import json; d=json.load(open("/tmp/bhote_scan.json")); kinds={f["kind"] for f in d["findings"]}; assert d["ok"] is False and {"fingerprint_machine_id","fingerprint_tpm","obfuscated_exec","remote_endpoint_hint","high_entropy_text","native_addon","magic_mismatch"} <= kinds, kinds; print("OK scan sample_bundle:", sorted(kinds), "files=", d["files_scanned"])'
+python3 -c 'import json; d=json.load(open("/tmp/bhote_scan.json")); kinds={f["kind"] for f in d["findings"]}; assert d["ok"] is False and {"fingerprint_machine_id","fingerprint_tpm","obfuscated_exec","remote_endpoint_hint","high_entropy_text","native_addon","magic_mismatch"} <= kinds, kinds; assert d["fingerprint_sweep_count"]==2 and d["fingerprint_sources"]==["machine_id","tpm"], d["fingerprint_sources"]; print("OK scan sample_bundle:", sorted(kinds), "files=", d["files_scanned"], "sweep=", d["fingerprint_sweep_count"])'
 if "$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/sample_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" -- --strict < /dev/null > /dev/null 2>&1; then
   echo "ERROR: expected scan --strict to exit non-zero on sample_bundle" >&2
   exit 1
 else
   echo "OK scan --strict bites (non-zero exit)"
 fi
+
+echo ""
+echo "=== 4b. scan.crush fingerprint sweep fixture (exactly 12 distinct sources) ==="
+"$CRUSH_RUN" run "${LIBS[@]}" --fs-read-only --fs-root "$ROOT/fixtures/fingerprint_bundle" --crypto --max-steps 20000000 "$ROOT/capsules/scan.crush" < /dev/null | tee /tmp/bhote_sweep.json
+python3 -c 'import json; d=json.load(open("/tmp/bhote_sweep.json")); expect=["machine_id","dmi","gpu_uuid","display_edid","mac_address","battery","luks_uuid","boot_id","efivars","kernel_lockdown","kernel_taint","os_release"]; assert d["fingerprint_sweep_count"]==12, d; assert d["fingerprint_sources"]==expect, d["fingerprint_sources"]; assert d["fingerprint_sweep_weight"]==200, d["fingerprint_sweep_weight"]; kinds={f["kind"] for f in d["findings"]}; assert {"fingerprint_"+e for e in expect} <= kinds, kinds; print("OK fingerprint sweep=12:", d["fingerprint_sources"])'
+rm -f /tmp/bhote_sweep.json
 
 echo ""
 echo "=== 5. report.crush (crush-essentials: table, csv, html, ndjson + --strict) ==="
