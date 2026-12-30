@@ -150,6 +150,38 @@ Notes:
 - **Fail-closed:** if a kernel lacks a required feature (e.g., Landlock `ENOSYS`), `bhote run` refuses to launch unless `--best-effort` is explicitly passed.
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`.
 
+## GitHub Action: diff-audit PR gate
+
+Other repos can gate PRs on test-weakening / sandbox-weakening diffs:
+
+```yaml
+name: bhote diff-audit
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  diff-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: nixpt/bhote@v0.2.0
+        # strict: "true" is the default (exit 1 on high/critical findings);
+        # base-ref defaults to the PR base SHA.
+```
+
+The action installs Crush via `nixpt/setup-crush`, diffs
+`base...HEAD`, and runs `capsules/diff_audit.crush` with filesystem access
+confined to a temp root holding only the diff. The auditor's only
+dependency (`glob`) is vendored under `vendor/glob/` at the
+`capsule.lock` rev and SHA-256-verified by the gate script, so the gate
+itself performs no network fetch (`GLOB_DIR` can point at an explicit
+local checkout instead). The JSON report is written
+to the step summary and exposed as the `report` output. bhote dogfoods it
+report-only in `.github/workflows/diff-audit.yml` (its fixtures contain
+intentional sabotage patterns).
+
 ## CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs three jobs:
