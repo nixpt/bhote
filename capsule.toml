@@ -1,6 +1,6 @@
 [capsule]
 name = "bhote"
-version = "0.19.3"
+version = "0.20.0"
 edition = "2026"
 license = "MIT OR Apache-2.0"
 description = "Zero-network bundle scanner, PR test-weakening diff auditor, report generator, and fail-closed zandbox profile emitter & enforcer"
