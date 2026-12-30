@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      allow_major:
+        description: "Allow 0.x -> 1.0.0 on breaking changes"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Log the version bump without committing, tagging, or releasing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Bump SemVer & release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore(release):')
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Run scripts/bump-version.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMPVER_RELEASE_ALL: "1"
+          BUMPVER_ALLOW_MAJOR: ${{ inputs.allow_major == true && '1' || '0' }}
+          BUMPVER_DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
+          BUMPVER_MAIN_BRANCH: main
+        run: ./scripts/bump-version.sh

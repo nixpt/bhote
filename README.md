@@ -153,3 +153,5 @@ Notes:
 - **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
 - **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs [`scripts/bump-version.sh`](scripts/bump-version.sh) on merges to `main` (`BUMPVER_RELEASE_ALL=1`) to bump SemVer (`patch` by default, `minor` for `feat:` or breaking on `0.x`), tag `vX.Y.Z`, and create a GitHub Release.
+

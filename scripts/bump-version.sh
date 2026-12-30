@@ -115,6 +115,13 @@ else
   SUBJECT_LINES="$(git log --pretty=format:'%s' "${LAST_TAG}..HEAD" 2>/dev/null || true)"
   BODY_LINES="$(git log --pretty=format:'%b' "${LAST_TAG}..HEAD" 2>/dev/null || true)"
 
+  # Never mint an empty patch bump when HEAD is already at LAST_TAG (or only has release commits).
+  NON_RELEASE_SUBJECTS="$(printf '%s\n' "$SUBJECT_LINES" | grep -vE '^[[:space:]]*$|^chore\(release\):' || true)"
+  if [ -z "$NON_RELEASE_SUBJECTS" ]; then
+    log "no new non-release commits since ${LAST_TAG} — nothing to release"
+    exit 0
+  fi
+
   is_breaking() {
     printf '%s' "$SUBJECT_LINES" | grep -qE '^[a-z]+(\([^)]*\))?!:' && return 0
     printf '%s' "$BODY_LINES"    | grep -qE '^BREAKING[[:space:]]CHANGE:' && return 0
