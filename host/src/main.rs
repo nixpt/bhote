@@ -12,6 +12,7 @@ mod egress;
 mod heartbeat;
 mod classify;
 mod pack;
+mod delete_guard;
 mod quarantine;
 mod report;
 mod session;
@@ -304,6 +305,13 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<PackCmd>,
     },
+    /// Mass-delete guard: watch a root (default $HOME) for delete bursts,
+    /// pinpoint the culprit via /proc fd holders, kill only it (never a
+    /// human/root process). NDJSON alarms.
+    DeleteGuard {
+        #[command(subcommand)]
+        action: DeleteGuardCmd,
+    },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
         /// Path to JSON report file (or `-` for stdin).
@@ -503,6 +511,33 @@ enum PackCmd {
     },
     /// Evaluate quorum alarms + stale peers; exit 1 when not ok.
     Check,
+}
+
+#[derive(Subcommand)]
+enum DeleteGuardCmd {
+    /// Run the watcher (long-running; systemd ExecStart).
+    Watch {
+        /// Watched root (default $HOME / MDG_GUARD_ROOT).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Deletes within the window that fire an alarm (HALT_THRESHOLD).
+        #[arg(long)]
+        threshold: Option<usize>,
+        /// Burst window seconds (HALT_WINDOW).
+        #[arg(long)]
+        window: Option<u64>,
+        /// Seconds between alarms (MDG_COOLDOWN).
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Log what would be killed, kill nothing (MDG_DRY_RUN=1).
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show config, marker state, and recent alarms.
+    Status {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1738,6 +1773,19 @@ fn main() -> ExitCode {
         Cmd::Classify { input, fail_on } => classify::cmd_classify(input, fail_on),
         Cmd::Pack { config, bus, watch, interval, count, action } =>
             cmd_pack(config, bus, watch, interval, count, action),
+        Cmd::DeleteGuard { action } => match action {
+            DeleteGuardCmd::Watch { root, threshold, window, cooldown, dry_run } => {
+                let mut cfg = delete_guard::Config::from_env(root);
+                if let Some(v) = threshold { cfg.threshold = v; }
+                if let Some(v) = window { cfg.window = Duration::from_secs(v); }
+                if let Some(v) = cooldown { cfg.cooldown = Duration::from_secs(v); }
+                if dry_run { cfg.dry_run = true; }
+                delete_guard::cmd_watch(cfg)
+            }
+            DeleteGuardCmd::Status { root } => {
+                delete_guard::cmd_status(&delete_guard::Config::from_env(root))
+            }
+        },
         Cmd::Report {
             input,
             format,
