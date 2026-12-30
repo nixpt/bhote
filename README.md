@@ -168,7 +168,11 @@ jobs:
 
 The action installs Crush via `nixpt/setup-crush`, diffs
 `base...HEAD`, and runs `capsules/diff_audit.crush` with filesystem access
-confined to a temp root holding only the diff. The JSON report is written
+confined to a temp root holding only the diff. The auditor's only
+dependency (`glob`) is vendored under `vendor/glob/` at the
+`capsule.lock` rev and SHA-256-verified by the gate script, so the gate
+itself performs no network fetch (`GLOB_DIR` can point at an explicit
+local checkout instead). The JSON report is written
 to the step summary and exposed as the `report` output. bhote dogfoods it
 report-only in `.github/workflows/diff-audit.yml` (its fixtures contain
 intentional sabotage patterns).

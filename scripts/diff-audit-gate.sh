@@ -9,6 +9,8 @@
 #   BHOTE_DIR  bhote checkout (default: this script's repo root)
 #   CRUSH_RUN  crush-run binary (default: crush-run on PATH)
 #   WORKSPACE  repo to audit (default: $GITHUB_WORKSPACE or .)
+#   GLOB_DIR   glob-crush checkout override (default: vendored copy in
+#              vendor/glob, hash-verified; no network fetch either way)
 set -euo pipefail
 
 BASE_REF="${BASE_REF:?BASE_REF is required (e.g. origin/main)}"
@@ -17,9 +19,24 @@ BHOTE_DIR="${BHOTE_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 CRUSH_RUN="${CRUSH_RUN:-crush-run}"
 WORKSPACE="${WORKSPACE:-${GITHUB_WORKSPACE:-.}}"
 
-# glob is audit.crush's only dependency; pin the capsule.lock rev.
-GLOB_URL="https://github.com/nixpt/glob-crush"
-GLOB_REV="4166ae6ab8657d3291ea3600edb5ef19b6025728"
+# glob is audit.crush's only dependency. It is vendored (vendor/glob,
+# glob-crush v0.1.0 @ capsule.lock rev 4166ae6) and hash-verified here,
+# so the gate performs no network fetch at all. GLOB_DIR may point at
+# an explicit local checkout/cache instead; that is the operator's
+# supply-chain call and skips the vendored hash pin.
+GLOB_SHA256="a608b373ba7c0b3e2975527ce825e39ee06bd71f0806448965928a7b3828e52e"
+if [ -z "${GLOB_DIR:-}" ]; then
+  GLOB_DIR="$BHOTE_DIR/vendor/glob"
+  actual="$(sha256sum "$GLOB_DIR/src/glob.crush" | cut -d' ' -f1)"
+  if [ "$actual" != "$GLOB_SHA256" ]; then
+    echo "vendored glob.crush hash mismatch: $actual != $GLOB_SHA256" >&2
+    exit 1
+  fi
+fi
+if [ ! -f "$GLOB_DIR/src/glob.crush" ]; then
+  echo "glob dependency not found at $GLOB_DIR/src/glob.crush" >&2
+  exit 1
+fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -30,12 +47,7 @@ if [ ! -s "$TMP/pr.diff" ]; then
   exit 0
 fi
 
-git init -q "$TMP/glob"
-git -C "$TMP/glob" remote add origin "$GLOB_URL"
-git -C "$TMP/glob" fetch -q --depth 1 origin "$GLOB_REV"
-git -C "$TMP/glob" checkout -q FETCH_HEAD
-
-ARGS=(run -L "$BHOTE_DIR/src" -L "$TMP/glob/src"
+ARGS=(run -L "$BHOTE_DIR/src" -L "$GLOB_DIR/src"
   --fs --fs-root "$TMP" --max-steps 5000000
   "$BHOTE_DIR/capsules/diff_audit.crush")
 if [ "$STRICT" = "true" ]; then
