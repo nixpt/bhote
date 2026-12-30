@@ -20,7 +20,7 @@ LockPersonality=true
 RestrictSUIDSGID=true
 Restart=on-failure
 RestartSec=5
-# Exit 2 means "events seen" on a bounded run; the daemon shape runs
+# Exit 2 means "activity seen" on a bounded run; the daemon shape runs
 # until killed, so a failure exit here is a real could-not-watch.
 SuccessExitStatus=2
 

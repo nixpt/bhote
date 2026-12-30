@@ -31,8 +31,10 @@ const SCHEMA: &str = "bhote.canary_trap.v1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrapEntry {
     pub label: String,
-    /// Fingerprint source id (e.g. `dmi_product_uuid`); additive in
-    /// schema v1, absent in manifests planted before Wave 5.
+    /// Canonical fingerprint source id from `fingerprint::SOURCES`
+    /// (e.g. `dmi`) when the decoy mirrors a real source; empty for
+    /// non-fingerprint secret canaries. Additive in schema v1, absent
+    /// in manifests planted before Wave 5.
     #[serde(default)]
     pub source: String,
     pub rel_path: PathBuf,
@@ -129,8 +131,30 @@ fn edid_decoy(seed: &str) -> Vec<u8> {
     edid
 }
 
+/// Canonical fingerprint source id for a decoy label, empty for
+/// non-fingerprint secret canaries (`.env`/API key/cookie).
+fn canonical_source(label: &str) -> &'static str {
+    match label {
+        "machine_id" | "dbus_machine_id" => "machine_id",
+        "dmi_product_uuid" | "dmi_product_serial" | "dmi_board_serial" | "dmi_product_name"
+        | "dmi_sys_vendor" | "dmi_bios_version" => "dmi",
+        "tpm_public" | "tpm_eventlog" | "tpm_version" => "tpm",
+        "boot_id" => "boot_id",
+        "hostname" => "hostname",
+        "edid" => "display_edid",
+        "battery_serial" | "battery_model" => "battery",
+        "mac_address" => "mac_address",
+        "block_serial" | "block_model" => "block_device",
+        "luks_uuid" => "luks_uuid",
+        "gpu_uuid" => "gpu_uuid",
+        "secureboot_efivar" => "efivars",
+        "kernel_lockdown" => "kernel_lockdown",
+        _ => "",
+    }
+}
+
 /// (label, rel_path, content). Every rel_path is traversal-validated in
-/// `plant` before anything is written; labels double as source ids.
+/// `plant` before anything is written.
 fn decoys(seed: &str) -> Vec<(&'static str, PathBuf, Vec<u8>)> {
     let text = |label: &'static str, rel: &str, content: String| {
         (label, PathBuf::from(rel), content.into_bytes())
@@ -346,7 +370,7 @@ pub fn plant(dir: &Path) -> Result<PlantReport> {
         let meta = fs::metadata(&path)?;
         entries.push(TrapEntry {
             label: label.to_string(),
-            source: label.to_string(),
+            source: canonical_source(label).to_string(),
             rel_path: rel,
             sha256: sha256_bytes(&content),
             size: meta.len(),
@@ -464,7 +488,7 @@ pub fn check(dir: &Path) -> Result<(String, Vec<serde_json::Value>)> {
                 "evidence": evidence,
                 "trap_id": manifest.trap_id,
                 "label": entry.label,
-                "source": if entry.source.is_empty() { entry.label.as_str() } else { entry.source.as_str() },
+                "source": if entry.source.is_empty() { canonical_source(&entry.label) } else { entry.source.as_str() },
             }));
         };
         // Stat before any read: reading here would move atime ourselves.
@@ -766,8 +790,25 @@ mod tests {
             assert!(!raw.contains(value.trim()), "manifest leaks {rel} value");
         }
         let manifest: TrapManifest = serde_json::from_str(&raw).unwrap();
-        assert!(manifest.entries.iter().all(|e| !e.source.is_empty()));
-        assert!(manifest.entries.iter().any(|e| e.source == "edid"));
+        for entry in &manifest.entries {
+            match entry.label.as_str() {
+                "env_token" | "api_key" | "cookie" => {
+                    assert!(entry.source.is_empty(), "{}", entry.label)
+                }
+                _ => {
+                    assert!(!entry.source.is_empty(), "{}", entry.label);
+                    assert!(
+                        crate::fingerprint::SOURCES
+                            .iter()
+                            .any(|s| s.id == entry.source),
+                        "{} -> {} is not canonical",
+                        entry.label,
+                        entry.source
+                    );
+                }
+            }
+        }
+        assert!(manifest.entries.iter().any(|e| e.source == "display_edid"));
         // Remove collapses the whole fake tree.
         remove(&dir).unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);

@@ -45,6 +45,67 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Linux UAPI fanotify constants and wire structs. Defined locally so the
+/// watcher also compiles on Android/Termux toolchains whose libc crate
+/// omits the fanotify bindings; values match `linux/fanotify.h`.
+mod fan {
+    use std::ffi::{c_char, c_int};
+
+    pub const FAN_ACCESS: u64 = 0x0000_0001;
+    pub const FAN_OPEN: u64 = 0x0000_0020;
+    pub const FAN_Q_OVERFLOW: u64 = 0x0000_4000;
+    pub const FAN_OPEN_PERM: u64 = 0x0001_0000;
+    pub const FAN_ACCESS_PERM: u64 = 0x0002_0000;
+    pub const FAN_EVENT_ON_CHILD: u64 = 0x0800_0000;
+    pub const FAN_ONDIR: u64 = 0x4000_0000;
+
+    pub const FAN_CLOEXEC: u32 = 0x0000_0001;
+    pub const FAN_NONBLOCK: u32 = 0x0000_0002;
+    pub const FAN_CLASS_NOTIF: u32 = 0x0000_0000;
+    pub const FAN_CLASS_CONTENT: u32 = 0x0000_0004;
+    pub const FAN_REPORT_FID: u32 = 0x0000_0200;
+
+    pub const FAN_MARK_ADD: u32 = 0x0000_0001;
+    pub const FAN_ALLOW: u32 = 0x01;
+
+    #[repr(C)]
+    pub struct EventMetadata {
+        pub event_len: u32,
+        pub vers: u8,
+        pub reserved: u8,
+        pub metadata_len: u16,
+        pub mask: u64,
+        pub fd: c_int,
+        pub pid: c_int,
+    }
+
+    #[repr(C)]
+    pub struct Response {
+        pub fd: c_int,
+        pub response: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn init(flags: u32, event_f_flags: u32) -> c_int {
+        unsafe { libc::fanotify_init(flags, event_f_flags) }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn init(flags: u32, event_f_flags: u32) -> c_int {
+        unsafe { libc::syscall(libc::SYS_fanotify_init, flags, event_f_flags) as c_int }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn mark(fd: c_int, flags: u32, mask: u64, dirfd: c_int, path: *const c_char) -> c_int {
+        unsafe { libc::fanotify_mark(fd, flags, mask, dirfd, path) }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn mark(fd: c_int, flags: u32, mask: u64, dirfd: c_int, path: *const c_char) -> c_int {
+        unsafe { libc::syscall(libc::SYS_fanotify_mark, fd, flags, mask, dirfd, path) as c_int }
+    }
+}
+
 pub const SCHEMA: &str = "bhote.watch.v1";
 /// Bound on watched paths: FID mode spends one fanotify group per
 /// path, and the fingerprint set is small by design.
@@ -54,9 +115,9 @@ pub const MAX_PATHS: usize = 128;
 pub struct Opts {
     /// Explicit paths; empty means the default fingerprint set.
     pub paths: Vec<PathBuf>,
-    /// Reader comm names to suppress (counted, not emitted).
-    pub allow_comm: Vec<String>,
-    /// Reader pids to suppress (counted, not emitted).
+    /// Reader pids to suppress in notify mode (counted, not emitted).
+    /// Never applied in `--permission` measurement mode; pid 0 means an
+    /// unattributed FID event and is not a valid reader pid.
     pub allow_pid: Vec<i32>,
     /// Permission events (allow-all in this spike; needs CAP_SYS_ADMIN).
     pub permission: bool,
@@ -108,7 +169,9 @@ const DEFAULT_GLOBS: &[(&str, &str)] = &[
     ("/sys/class/block", "dm/uuid"),
 ];
 
-/// Source id for a watched path, shared naming with the trap decoys.
+/// Canonical fingerprint source id for a watched path (the same ids as
+/// `fingerprint::SOURCES`); arbitrary `--path` files outside the known
+/// sources report `unknown`, never a made-up source.
 pub fn source_for(path: &Path) -> &'static str {
     let p = path.to_string_lossy();
     if p.ends_with("/machine-id") {
@@ -117,26 +180,28 @@ pub fn source_for(path: &Path) -> &'static str {
         "boot_id"
     } else if p.contains("/class/dmi/id/") {
         "dmi"
-    } else if p.ends_with("/edid") {
-        "edid"
+    } else if p.contains("/class/drm/") && p.ends_with("/edid") {
+        "display_edid"
     } else if p.contains("/class/power_supply/") {
-        "battery_serial"
+        "battery"
     } else if p.contains("/class/tpm/") {
-        "tpm_version"
+        "tpm"
     } else if p.contains("/class/net/") && p.ends_with("/address") {
         "mac_address"
     } else if p.ends_with("/dm/uuid") {
         "luks_uuid"
+    } else if p.contains("/class/block/") {
+        "block_device"
     } else if p.contains("/driver/nvidia/") {
         "gpu_uuid"
-    } else if p.contains("/efivars/") {
-        "secureboot_efivar"
+    } else if p.contains("/efivars/") || p.contains("/firmware/efi/") {
+        "efivars"
     } else if p.ends_with("/security/lockdown") {
         "kernel_lockdown"
-    } else if p.ends_with("/kernel/hostname") {
+    } else if p.ends_with("/kernel/hostname") || p == "/etc/hostname" {
         "hostname"
     } else {
-        "fingerprint_source"
+        "unknown"
     }
 }
 
@@ -233,19 +298,19 @@ fn reader_identity(pid: i32) -> (Option<String>, Option<String>) {
 
 pub fn mask_names(mask: u64) -> Vec<&'static str> {
     let mut names = Vec::new();
-    if mask & libc::FAN_ACCESS != 0 {
+    if mask & fan::FAN_ACCESS != 0 {
         names.push("access");
     }
-    if mask & libc::FAN_OPEN != 0 {
+    if mask & fan::FAN_OPEN != 0 {
         names.push("open");
     }
-    if mask & libc::FAN_ACCESS_PERM != 0 {
+    if mask & fan::FAN_ACCESS_PERM != 0 {
         names.push("access_perm");
     }
-    if mask & libc::FAN_OPEN_PERM != 0 {
+    if mask & fan::FAN_OPEN_PERM != 0 {
         names.push("open_perm");
     }
-    if mask & libc::FAN_Q_OVERFLOW != 0 {
+    if mask & fan::FAN_Q_OVERFLOW != 0 {
         names.push("queue_overflow");
     }
     names
@@ -265,7 +330,7 @@ impl Drop for Group {
 }
 
 fn fanotify_init(flags: u32) -> Result<i32> {
-    let fd = unsafe { libc::fanotify_init(flags, libc::O_RDONLY as u32) };
+    let fd = fan::init(flags, libc::O_RDONLY as u32);
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("fanotify_init");
     }
@@ -275,15 +340,7 @@ fn fanotify_init(flags: u32) -> Result<i32> {
 fn fanotify_mark(fd: i32, mask: u64, path: &Path) -> Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("watch path contains NUL: {}", path.display()))?;
-    let rc = unsafe {
-        libc::fanotify_mark(
-            fd,
-            libc::FAN_MARK_ADD,
-            mask,
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-        )
-    };
+    let rc = fan::mark(fd, fan::FAN_MARK_ADD, mask, libc::AT_FDCWD, c_path.as_ptr());
     if rc != 0 {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("fanotify_mark {}", path.display()));
@@ -293,12 +350,12 @@ fn fanotify_mark(fd: i32, mask: u64, path: &Path) -> Result<()> {
 
 fn event_mask(permission: bool, is_dir: bool) -> u64 {
     let mut mask = if permission {
-        libc::FAN_ACCESS_PERM | libc::FAN_OPEN_PERM
+        fan::FAN_ACCESS_PERM | fan::FAN_OPEN_PERM
     } else {
-        libc::FAN_ACCESS | libc::FAN_OPEN
+        fan::FAN_ACCESS | fan::FAN_OPEN
     };
     if is_dir {
-        mask |= libc::FAN_ONDIR | libc::FAN_EVENT_ON_CHILD;
+        mask |= fan::FAN_ONDIR | fan::FAN_EVENT_ON_CHILD;
     }
     mask
 }
@@ -320,11 +377,11 @@ fn open_groups(
     explicit: bool,
 ) -> Result<(Mode, Vec<Group>, Vec<PathBuf>)> {
     let class = if permission {
-        libc::FAN_CLASS_CONTENT
+        fan::FAN_CLASS_CONTENT
     } else {
-        libc::FAN_CLASS_NOTIF
+        fan::FAN_CLASS_NOTIF
     };
-    match fanotify_init(class | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK) {
+    match fanotify_init(class | fan::FAN_CLOEXEC | fan::FAN_NONBLOCK) {
         Ok(fd) => {
             let group = Group { fd, path: None };
             for path in paths {
@@ -337,10 +394,10 @@ fn open_groups(
             let mut unwatched = Vec::new();
             for path in paths {
                 let fd = fanotify_init(
-                    libc::FAN_CLASS_NOTIF
-                        | libc::FAN_CLOEXEC
-                        | libc::FAN_NONBLOCK
-                        | libc::FAN_REPORT_FID,
+                    fan::FAN_CLASS_NOTIF
+                        | fan::FAN_CLOEXEC
+                        | fan::FAN_NONBLOCK
+                        | fan::FAN_REPORT_FID,
                 )
                 .context("fanotify_init (FID fallback)")?;
                 let group = Group {
@@ -388,9 +445,21 @@ pub struct Summary {
     pub overflows: u64,
 }
 
+impl Summary {
+    /// Anything observed at all: emitted reads, suppressed allowlisted
+    /// reads, or queue overflows. A suppressed-only or overflow-only run
+    /// is not quiet and must not exit 0.
+    pub fn saw_activity(&self) -> bool {
+        self.events > 0 || self.suppressed > 0 || self.overflows > 0
+    }
+}
+
 /// Run the watch. Returns the summary; the caller maps it to an exit
-/// code (0 quiet, 2 events seen, 1 could-not-watch).
+/// code (0 quiet, 2 activity seen, 1 could-not-watch).
 pub fn run(opts: &Opts) -> Result<Summary> {
+    if opts.allow_pid.iter().any(|pid| *pid <= 0) {
+        bail!("--allow-pid must be a positive pid (0 marks unattributed events, not a reader)");
+    }
     require_root(unsafe { libc::geteuid() })?;
     let (paths, missing) = if opts.paths.is_empty() {
         default_paths()
@@ -506,16 +575,14 @@ pub fn run(opts: &Opts) -> Result<Summary> {
                     break;
                 }
                 let mut offset = 0usize;
-                while offset + std::mem::size_of::<libc::fanotify_event_metadata>() <= n as usize {
+                while offset + std::mem::size_of::<fan::EventMetadata>() <= n as usize {
                     // SAFETY: kernel-written metadata, length-checked
                     // against the read size before each step.
                     let meta = unsafe {
-                        std::ptr::read_unaligned(
-                            buf[offset..].as_ptr() as *const libc::fanotify_event_metadata
-                        )
+                        std::ptr::read_unaligned(buf[offset..].as_ptr() as *const fan::EventMetadata)
                     };
                     let event_len = meta.event_len as usize;
-                    if event_len < std::mem::size_of::<libc::fanotify_event_metadata>()
+                    if event_len < std::mem::size_of::<fan::EventMetadata>()
                         || offset + event_len > n as usize
                     {
                         bail!("malformed fanotify event (len {event_len})");
@@ -542,9 +609,20 @@ pub fn run(opts: &Opts) -> Result<Summary> {
     Ok(summary)
 }
 
+/// Allowlist suppression is by exact pid only: comm is 15 bytes and any
+/// reader can set it with `prctl(PR_SET_NAME)`, so it is evidence, never
+/// a trust key. Suppression is disabled in `--permission` mode so the
+/// measurement spike sees every permission round-trip.
+fn reader_allowlisted(opts: &Opts, self_pid: i32, pid: i32) -> bool {
+    if opts.permission {
+        return false;
+    }
+    pid == self_pid || (pid > 0 && opts.allow_pid.contains(&pid))
+}
+
 fn handle_event(
     group: &Group,
-    meta: &libc::fanotify_event_metadata,
+    meta: &fan::EventMetadata,
     opts: &Opts,
     self_pid: i32,
     summary: &mut Summary,
@@ -552,16 +630,16 @@ fn handle_event(
     // Permission events must always be answered, even for allowlisted
     // or self reads, or the reader blocks until the group closes.
     // Spike policy: allow everything, measure, deny nothing yet.
-    if meta.mask & (libc::FAN_ACCESS_PERM | libc::FAN_OPEN_PERM) != 0 && meta.fd >= 0 {
-        let response = libc::fanotify_response {
+    if meta.mask & (fan::FAN_ACCESS_PERM | fan::FAN_OPEN_PERM) != 0 && meta.fd >= 0 {
+        let response = fan::Response {
             fd: meta.fd,
-            response: libc::FAN_ALLOW,
+            response: fan::FAN_ALLOW,
         };
         let rc = unsafe {
             libc::write(
                 group.fd,
                 &response as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::fanotify_response>(),
+                std::mem::size_of::<fan::Response>(),
             )
         };
         if rc < 0 {
@@ -576,7 +654,7 @@ fn handle_event(
     } else {
         group.path.clone()
     };
-    if meta.mask & libc::FAN_Q_OVERFLOW != 0 {
+    if meta.mask & fan::FAN_Q_OVERFLOW != 0 {
         summary.overflows += 1;
         emit(&serde_json::json!({
             "schema": SCHEMA,
@@ -588,11 +666,7 @@ fn handle_event(
         return Ok(());
     }
     let (comm, exe) = reader_identity(meta.pid);
-    let allowlisted = meta.pid == self_pid
-        || opts.allow_pid.contains(&meta.pid)
-        || comm
-            .as_deref()
-            .is_some_and(|c| opts.allow_comm.iter().any(|a| a == c));
+    let allowlisted = reader_allowlisted(opts, self_pid, meta.pid);
     if allowlisted {
         summary.suppressed += 1;
         return Ok(());
@@ -628,39 +702,86 @@ mod tests {
     }
 
     #[test]
-    fn source_names_match_trap_labels() {
-        assert_eq!(source_for(Path::new("/etc/machine-id")), "machine_id");
-        assert_eq!(
-            source_for(Path::new("/proc/sys/kernel/random/boot_id")),
-            "boot_id"
+    fn source_ids_match_canonical_fingerprint_table() {
+        for (path, expected) in [
+            ("/etc/machine-id", "machine_id"),
+            ("/proc/sys/kernel/random/boot_id", "boot_id"),
+            ("/sys/class/dmi/id/product_uuid", "dmi"),
+            ("/sys/class/drm/card0-DP-1/edid", "display_edid"),
+            ("/sys/class/power_supply/BAT0/serial_number", "battery"),
+            ("/sys/class/tpm/tpm0/tpm_version_major", "tpm"),
+            ("/sys/class/net/eth0/address", "mac_address"),
+            ("/sys/class/block/dm-0/dm/uuid", "luks_uuid"),
+            ("/sys/class/block/sda/device/serial", "block_device"),
+            (
+                "/proc/driver/nvidia/gpus/0000:01:00.0/information",
+                "gpu_uuid",
+            ),
+            (
+                "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+                "efivars",
+            ),
+            ("/sys/kernel/security/lockdown", "kernel_lockdown"),
+            ("/proc/sys/kernel/hostname", "hostname"),
+        ] {
+            assert_eq!(source_for(Path::new(path)), expected, "{path}");
+            assert!(
+                crate::fingerprint::SOURCES.iter().any(|s| s.id == expected),
+                "{expected} is not a canonical fingerprint source id"
+            );
+        }
+        assert_eq!(source_for(Path::new("/etc/passwd")), "unknown");
+    }
+
+    #[test]
+    fn allowlist_is_pid_only_and_off_in_permission_mode() {
+        let notify = Opts {
+            allow_pid: vec![42],
+            ..Opts::default()
+        };
+        assert!(reader_allowlisted(&notify, 7, 7));
+        assert!(reader_allowlisted(&notify, 7, 42));
+        assert!(!reader_allowlisted(&notify, 7, 0));
+        assert!(!reader_allowlisted(&notify, 7, 43));
+        let permission = Opts {
+            allow_pid: vec![42],
+            permission: true,
+            ..Opts::default()
+        };
+        assert!(!reader_allowlisted(&permission, 7, 7));
+        assert!(!reader_allowlisted(&permission, 7, 42));
+        assert!(
+            run(&Opts {
+                allow_pid: vec![0],
+                ..Opts::default()
+            })
+            .is_err()
         );
-        assert_eq!(
-            source_for(Path::new("/sys/class/dmi/id/product_uuid")),
-            "dmi"
-        );
-        assert_eq!(
-            source_for(Path::new("/sys/class/drm/card0-DP-1/edid")),
-            "edid"
-        );
-        assert_eq!(
-            source_for(Path::new("/sys/class/power_supply/BAT0/serial_number")),
-            "battery_serial"
-        );
-        assert_eq!(
-            source_for(Path::new("/sys/class/net/eth0/address")),
-            "mac_address"
-        );
-        assert_eq!(source_for(Path::new("/etc/passwd")), "fingerprint_source");
+    }
+
+    #[test]
+    fn suppressed_only_and_overflow_only_are_activity() {
+        let suppressed = Summary {
+            suppressed: 1,
+            ..Summary::default()
+        };
+        let overflow = Summary {
+            overflows: 1,
+            ..Summary::default()
+        };
+        assert!(!Summary::default().saw_activity());
+        assert!(suppressed.saw_activity());
+        assert!(overflow.saw_activity());
     }
 
     #[test]
     fn mask_names_cover_notify_and_permission() {
         assert_eq!(
-            mask_names(libc::FAN_ACCESS | libc::FAN_OPEN),
+            mask_names(fan::FAN_ACCESS | fan::FAN_OPEN),
             ["access", "open"]
         );
-        assert_eq!(mask_names(libc::FAN_ACCESS_PERM), ["access_perm"]);
-        assert_eq!(mask_names(libc::FAN_Q_OVERFLOW), ["queue_overflow"]);
+        assert_eq!(mask_names(fan::FAN_ACCESS_PERM), ["access_perm"]);
+        assert_eq!(mask_names(fan::FAN_Q_OVERFLOW), ["queue_overflow"]);
         assert!(mask_names(0).is_empty());
     }
 

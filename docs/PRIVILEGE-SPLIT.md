@@ -74,7 +74,7 @@ config prerequisite is in place:
 - **bhote-watch** (Wave 5): `bhote watch` (notify-only default;
   `--permission` is an allow-all spike, see `docs/WATCH.md`). Not
   enabled by `--enable`; enable explicitly once the allowlist
-  (`--allow-comm`) matches the host's legitimate readers.
+  (`--allow-pid`) matches the host's legitimate readers.
 - **bhote-heartbeat** (PR #8): `bhote heartbeat --trap-dir
   /var/lib/bhote/traps --out /var/lib/bhote/heartbeat.ndjson`.
 - **bhote-classify** (PR #9): `bhote classify --input

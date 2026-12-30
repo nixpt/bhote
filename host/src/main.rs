@@ -265,15 +265,14 @@ enum Cmd {
     /// unprivileged): NDJSON `fingerprint_read` events with reader
     /// pid/comm for real /sys + /proc fingerprint sources. Notify-only
     /// unless --permission (allow-all spike; see docs/WATCH.md).
-    /// Exit 0 quiet, 2 events seen, 1 could not watch.
+    /// Exit 0 quiet (no events, suppressions or overflows), 2 activity
+    /// seen, 1 could not watch.
     Watch {
         /// Path to watch (repeatable; default: fingerprint source set).
         #[arg(long)]
         path: Vec<PathBuf>,
-        /// Suppress reader comm name (repeatable; counted in summary).
-        #[arg(long)]
-        allow_comm: Vec<String>,
-        /// Suppress reader pid (repeatable; counted in summary).
+        /// Suppress reader pid in notify mode (repeatable; positive;
+        /// counted in summary; never applied with --permission).
         #[arg(long)]
         allow_pid: Vec<i32>,
         /// Permission events instead of notifications (needs
@@ -2233,17 +2232,22 @@ fn main() -> ExitCode {
         } => cmd_verify_manifest(manifest, public_key, signature),
         Cmd::Inspect { path, format } => cmd_inspect(path, format),
         Cmd::Trap { action } => cmd_trap(action),
-        Cmd::Watch { path, allow_comm, allow_pid, permission, duration_ms, max_events } => {
+        Cmd::Watch {
+            path,
+            allow_pid,
+            permission,
+            duration_ms,
+            max_events,
+        } => {
             let opts = watch::Opts {
                 paths: path,
-                allow_comm,
                 allow_pid,
                 permission,
                 duration_ms,
                 max_events,
             };
             match watch::run(&opts) {
-                Ok(summary) if summary.events > 0 => Ok(ExitCode::from(2)),
+                Ok(summary) if summary.saw_activity() => Ok(ExitCode::from(2)),
                 Ok(_) => Ok(ExitCode::SUCCESS),
                 Err(err) => {
                     // Fail-closed must be machine-visible, not just a

@@ -34,10 +34,18 @@ in `watch_started`, not silently dropped). NDJSON
 (`bhote.watch.v1`): `watch_started`, `watch_degraded`,
 `fingerprint_read` (source, path, mask, reader pid/comm/exe-basename
 — never file contents, never a full exe path), `watch_overflow`,
-`watch_summary`, `watch_failed`. Exit 0 quiet, 2 events seen,
-1 could-not-watch. `--allow-comm`/`--allow-pid` suppress known
-readers; suppressed reads are counted in the summary so an allowlist
-cannot quietly swallow the signal. `--path` overrides the set
+`watch_summary`, `watch_failed`. Exit 0 quiet (no emitted reads, no
+suppressions, no overflows), 2 activity seen (any of those),
+1 could-not-watch. `--allow-pid` suppresses exact reader pids in
+notify mode (positive pids only; pid 0 is an unattributed FID event,
+not a reader); suppressed reads are counted in the summary and make
+the run non-quiet, so an allowlist cannot quietly swallow the signal.
+Comm is reported as evidence but never used for suppression: it is
+15 bytes and any process can spoof it with `prctl(PR_SET_NAME)`.
+Suppression is disabled in `--permission` mode so the measurement
+spike sees every permission round-trip. Source ids are the canonical
+ids from `host/src/fingerprint.rs` (`SOURCES`); arbitrary `--path`
+files outside the known sources report `unknown`. `--path` overrides the set
 (bounded at 128 paths). `--duration-ms`/`--max-events` bound a run
 for tests and one-shot gates; unbounded is the systemd shape
 (`deploy/systemd/bhote-watch.service`, not enabled by the installer).
@@ -83,8 +91,9 @@ Two modes, chosen by what the kernel grants, always announced in
   `unwatched` in `watch_started` (an explicitly `--path`-named file
   that cannot be marked is fatal instead) — and events for other
   processes arrive with `pid: 0`, only the watcher's own reads carry
-  a pid, so comm/exe attribution and `--allow-comm` suppression only
-  work in privileged mode. FID mode is detection without
+  a pid, so comm/exe attribution works only in privileged mode, and
+  exact-pid suppression only matches the watcher's own pid in FID
+  mode. FID mode is detection without
   attribution: inotify-shaped, with exact paths.
 
 `--permission` never falls back: no capability, no start. In this
@@ -152,9 +161,10 @@ a hot file, which is why the watched set is small and named.
   in another mount namespace, or gets the value from a helper
   (dbus, systemd-hostnamed) may not generate an event naming the
   real consumer. Helper reads are also the main false-positive
-  source — hence `--allow-comm` and summary suppression counts.
+  source — hence `--allow-pid` and summary suppression counts.
 - comm is 15 bytes and spoofable (`prctl(PR_SET_NAME)`); exe basename
-  races with reader exit. Treat identity as evidence, not proof.
+  races with reader exit. Treat identity as evidence, not proof; comm
+  is never an allowlist key.
   In FID mode there is no identity at all for other processes
   (`pid: 0`, measured above).
 - Events coalesce and the queue can overflow under a read storm;
