@@ -21,8 +21,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const SIGNED_SCHEMA_V1: &str = "bhote.signed_manifest.v1";
@@ -135,15 +135,44 @@ pub fn write_keypair(private_path: &Path, public_path: &Path, force: bool) -> Re
     let private_hex = hex_encode(&signing.to_bytes());
     let public_hex = hex_encode(verifying.as_bytes());
 
-    fs::write(private_path, format!("{private_hex}\n"))
+    write_key_file(private_path, &private_hex, 0o600, force)
         .with_context(|| format!("write private key {}", private_path.display()))?;
-    fs::set_permissions(private_path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 600 {}", private_path.display()))?;
-    fs::write(public_path, format!("{public_hex}\n"))
+    write_key_file(public_path, &public_hex, 0o644, force)
         .with_context(|| format!("write public key {}", public_path.display()))?;
-    fs::set_permissions(public_path, fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("chmod 644 {}", public_path.display()))?;
     Ok(public_hex)
+}
+
+/// Linux `O_NOFOLLOW` (bhote is Linux-only; no libc dep for one flag).
+const O_NOFOLLOW: i32 = 0o400_000;
+
+/// Write a key file with its final permissions from creation: the private
+/// key must never exist, even briefly, at umask-default 0644. Without
+/// `force` creation is exclusive (`O_EXCL`, which also refuses a planted
+/// symlink); with `force` an existing file is truncated only after
+/// `fchmod` to `mode`, and a symlink is refused outright (`O_NOFOLLOW`).
+fn write_key_file(path: &Path, hex: &str, mode: u32, force: bool) -> Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).mode(mode).custom_flags(O_NOFOLLOW);
+    if force {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("refusing to write key through symlink {}", path.display());
+        }
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    // Creation mode is masked by umask (0600 survives any sane umask, but
+    // a pre-existing file under --force keeps its old mode): pin the exact
+    // mode on the open fd before any key bytes land.
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {mode:o} {}", path.display()))?;
+    file.write_all(format!("{hex}\n").as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    file.sync_all().ok();
+    Ok(())
 }
 
 pub fn load_signing_key(path: &Path) -> Result<SigningKey> {
@@ -362,6 +391,35 @@ mod tests {
         fs::write(&bad, "abcd\n").unwrap();
         assert!(load_signing_key(&bad).is_err());
         assert!(load_verifying_key(&bad).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keygen_never_follows_symlink_or_widens_mode() {
+        let base = temp_base("symlink");
+        let target = base.join("victim.txt");
+        fs::write(&target, "keep me").unwrap();
+        let priv_key = base.join("signing.key");
+        let pub_key = base.join("signing.pub");
+        std::os::unix::fs::symlink(&target, &priv_key).unwrap();
+        // Planted symlink: refused with and without --force, target intact.
+        assert!(write_keypair(&priv_key, &pub_key, false).is_err());
+        assert!(write_keypair(&priv_key, &pub_key, true).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+
+        // --force over a pre-existing world-readable file ends at 0600.
+        fs::remove_file(&priv_key).unwrap();
+        fs::write(&priv_key, "old").unwrap();
+        fs::set_permissions(&priv_key, fs::Permissions::from_mode(0o644)).unwrap();
+        write_keypair(&priv_key, &pub_key, true).unwrap();
+        assert_eq!(
+            fs::metadata(&priv_key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&pub_key).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
