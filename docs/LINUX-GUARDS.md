@@ -203,3 +203,107 @@ buys the program nothing.
   all programs — normalize or score them; hard-deny breaks legitimate
   software and trains users to disable the guard.
 - Other operating systems. Linux mechanisms only; ports welcome.
+
+## Implementation waves
+
+Remaining coverage is split into six waves. Each wave is one draft
+PR, independently mergeable, with its own tests; no wave blocks
+shipping the previous one. Order is leverage-first: static detection
+and env scrubbing close the most fields for the least breakage,
+runtime masks come after the signals exist to measure them, and
+fanotify (root, kernel-facing) goes last. Coverage counts are
+estimates against the ~91 Linux-touching fields; "covered" means
+detected or denied/normalized, not necessarily hard-blocked.
+
+### Wave 1 — Scanner pattern pack + sweep count
+
+- Scope: every `new` static pattern in the tables above as one
+  fingerprint-source table in `src/scanner.crush` (path/API string,
+  category, weight: stable-ID vs category); scan report emits
+  `fingerprint_sweep_count` + source list; SARIF rules per category.
+  Covers detection for ~35 currently-uncovered fields (GPU UUID,
+  EDID, boot_id, battery serial, LUKS/block, efivars, lockdown/
+  taint, TracerPid, self/maps, proc/net, Electron input-event,
+  safeStorage, container markers…).
+- Depends on: nothing. First.
+- Tests: synthetic bundle touching N sources reports sweep=N with
+  correct weights; clean bundle sweep=0; non-ASCII/binary fixture;
+  test.sh green on 0.15.5 (0.13.0 documented gap unchanged).
+- PR: `feat(scanner): fingerprint-source pattern pack + sweep count`.
+
+### Wave 2 — Env scrub allowlist
+
+- Scope: safe-exec + zandbox profile emission default-deny
+  environment, caller-declared passthrough (`--env-allow`); scrub
+  list covers XDG_SESSION_TYPE/DESKTOP, USER, SSH_*, LANG/LC_*,
+  *_PROXY, NODE_OPTIONS, LD_PRELOAD/LD_LIBRARY_PATH, container=,
+  CI markers. Closes ~10 fields at runtime, no file masks needed.
+- Depends on: Wave 1 only for reporting (scrubbed vars named in
+  report); can merge in parallel.
+- Tests: child env dump shows only allowlisted vars; declared
+  passthrough works; safe-exec exit codes unchanged; profile-diff
+  flags a scrub-list removal as posture regression.
+- PR: `feat(safe-exec): environment scrub allowlist`.
+
+### Wave 3 — Strict-profile fingerprint mask set
+
+- Scope: named `fingerprint-mask` profile fragment: Landlock/
+  bind-mask `/proc/driver`, `/proc/net`, `/sys/class/{dmi,drm,
+  power_supply,tpm,bluetooth,block}`, `/sys/firmware`,
+  `/sys/kernel/security`, `/dev/kvm`, `/dev/input`, `/dev/uinput`;
+  normalize-binds: per-app synthetic machine-id, generic
+  os-release/resolv.conf/hosts, localtime→UTC, UTS hostname.
+  Each mask opt-in with documented breakage. Runtime-denies ~25
+  fields Wave 1 only detects.
+- Depends on: Wave 1 (measure before/after), egress veth/nft
+  wiring for the netns half (LAN gateway/MAC fields stay
+  detect-only until then — stated in PR).
+- Tests: sandboxed probe binary cannot read masked sources,
+  reads normalized values for binds; unmasked profile unchanged;
+  doctor reports mask availability; breakage fixtures (display
+  app + EDID mask opt-out).
+- PR: `feat(profile): fingerprint-mask strict fragment + normalize binds`.
+
+### Wave 4 — Classify wiring
+
+- Scope: consume Wave 1 sweep count + source weights; named
+  signals sandbox-probing, anti-debug (TracerPid/self/maps),
+  root+sweep, token-write+sweep; stable-ID sources weighted
+  above category fields; thresholds unchanged (<30/30–69/≥70).
+- Depends on: Wave 1 (sweep feed). Wave 2/3 events optional inputs.
+- Tests: fixtures genuine (distro+locale only) <30, sweep+egress
+  ≥70, sweep+declared-purpose mid-band; canary floor still 100.
+- PR: `feat(classify): fingerprint sweep + probing signals`.
+
+### Wave 5 — Traps + fanotify watch (evaluate, then build)
+
+- Scope: trap plant decoy EDID/power_supply/DMI-shaped fake sysfs
+  for sysfs-root-taking apps; spike fanotify permission events
+  over the Wave 3 mask set as root pack role `bhote watch`
+  (only layer seeing real sysfs reads); build only if spike shows
+  acceptable overhead/false-positive rate.
+- Depends on: Wave 3 mask set (watch list), pack/privilege-split
+  units merged.
+- Tests: trap roundtrip/tamper; fanotify fixture read generates
+  NDJSON event, allowlisted reader silent; overhead measured.
+- PR: `feat(trap): sysfs decoys` and, if spike passes,
+  `feat(watch): fanotify fingerprint-read events`.
+
+### Wave 6 — Registry indicators + docs/coverage audit
+
+- Scope: `fingerprint_api` indicator kinds for Wave 1 sources in
+  registry schema/examples/validator; re-audit this doc's tables
+  against shipped code, publish coverage count (detected / denied
+  / normalized / classify-only / honest-limit) replacing estimates.
+- Depends on: Waves 1–4 merged (5 optional).
+- Tests: validator accepts new kinds, rejects company/product
+  names in examples; example entry from synthetic sweep fixture.
+- PR: `feat(registry): fingerprint_api indicator kinds`.
+
+### Honest limits (no wave)
+
+CPUID, uname/sysinfo/statfs/getuid/clock, home-dir age, app
+self-knowledge: classify-only forever (seccomp uname filtering
+noted as possible Wave 3 stretch, not committed). Estimated end
+state: ~80/91 detected, ~50 runtime-denied/normalized, remainder
+classify-only by design.
