@@ -37,6 +37,9 @@ install -m755 host/target/release/bhote ~/.local/bin/bhote
 # Optional YARA-X bridge
 cargo build --release --manifest-path host/Cargo.toml --features yara
 
+# Optional honest device-check attestation (docs/ATTESTATION.md)
+cargo build --release --manifest-path host/Cargo.toml --features attest
+
 # Capsules: fetch locked deps, then verify manifest/capabilities
 crush-pkg check --message-format json
 ```
@@ -72,6 +75,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `gate` | Pre-install artifact gate: allow/warn/block |
 | `report` | text/csv/html/svg/SARIF 2.1.0 reports, signed exceptions |
 | `exceptions keygen\|sign\|verify` | Signed, expiring finding exceptions |
+| `attest issue\|verify` | Declared-purpose, category-only signed device-check attestation instead of covert fingerprinting (optional `attest` feature, docs/ATTESTATION.md) |
 | `scan-injection` | Agent-content injection scanner |
 | `scan-destructive` | Destructive command/code scanner |
 | `safe-exec` | Scan then exec with a default-deny (scrubbed) environment; exit 99 when blocked |
@@ -100,6 +104,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
 - [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md) — Wave 7 web fingerprint guards: browser-probe sources, beacon URLs, CNAME cloaking
+- [docs/ATTESTATION.md](docs/ATTESTATION.md) — honest anti-fraud device-check attestation (`bhote attest`, SDF/1 `bhote.device-check` v1): declared purpose, consent in the signed bytes, category-only fields, no stable identifiers
 - [docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md) — Wave 8 runtime correlation: per-PID sweep accumulation, egress/input/cloaked escalation, eBPF bridge
 - [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow

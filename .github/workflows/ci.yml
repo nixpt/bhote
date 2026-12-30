@@ -40,6 +40,10 @@ jobs:
         run: cargo test --manifest-path host/Cargo.toml --features ebpf
       - name: Clippy bhote-host with ebpf feature
         run: cargo clippy --manifest-path host/Cargo.toml --all-targets --features ebpf -- -D warnings
+      - name: Test bhote-host with attest feature
+        run: cargo test --manifest-path host/Cargo.toml --features attest
+      - name: Clippy bhote-host with attest feature
+        run: cargo clippy --manifest-path host/Cargo.toml --all-targets --features attest -- -D warnings
       - name: Test & Clippy workspace crates (agent-audit, secrets, posture, observe)
         run: |
           for crate in bhote-agent-audit bhote-secrets bhote-posture bhote-observe; do

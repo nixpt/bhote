@@ -22,6 +22,8 @@ mod session;
 mod yara;
 #[cfg(feature = "ebpf")]
 mod ebpf;
+#[cfg(feature = "attest")]
+mod attest;
 mod signing;
 mod trap;
 mod destructive;
@@ -462,6 +464,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ExceptionsCmd,
     },
+    /// Honest anti-fraud device-check attestation: issue or verify a
+    /// declared-purpose, category-only signed document (SDF/1
+    /// `bhote.device-check` v1) instead of covert fingerprinting.
+    /// Requires the `attest` cargo feature. See docs/ATTESTATION.md.
+    #[cfg(feature = "attest")]
+    Attest {
+        #[command(subcommand)]
+        cmd: AttestCmd,
+    },
     /// Scan untrusted content (agent config, skill files, manifests)
     /// for prompt-injection / obfuscation. Exit 0 clean, 1 warnings,
     /// 2 hard-deny.
@@ -849,6 +860,84 @@ enum ExceptionsCmd {
         /// Hostname to scope rules against (defaults to local hostname).
         #[arg(long)]
         host: Option<String>,
+    },
+}
+
+#[cfg(feature = "attest")]
+#[derive(Subcommand)]
+enum AttestCmd {
+    /// Issue a signed device-check document. Prints the exact consent
+    /// text to stderr and refuses to sign without `--consent`.
+    Issue {
+        /// Private key file (32 raw bytes or 64 hex chars; see
+        /// `bhote keygen`). Its did:key is the issuer verifiers pin.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Declared purpose: fraud-prevention|account-recovery|
+        /// abuse-prevention|transaction-risk.
+        #[arg(long, value_parser = ["fraud-prevention", "account-recovery", "abuse-prevention", "transaction-risk"])]
+        purpose: String,
+        /// Service identifier this document is issued for; verifiers
+        /// must present the same audience.
+        #[arg(long)]
+        audience: String,
+        /// Explicit consent to the printed consent text. Without it,
+        /// the text is printed and nothing is signed (exit 2).
+        #[arg(long)]
+        consent: bool,
+        /// Verifier challenge token to bind into the document.
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Behavior-registry entry id or signed-exception id this
+        /// attestation is issued under (docs/ATTESTATION.md).
+        #[arg(long)]
+        exception_ref: Option<String>,
+        /// Lifetime in seconds (1..=3600).
+        #[arg(long, default_value_t = attest::DEFAULT_TTL_SECS)]
+        ttl_secs: i64,
+        /// Category override: linux|macos|windows|android|ios|other|unknown.
+        #[arg(long)]
+        platform: Option<String>,
+        /// Category override: desktop|laptop|server|phone|tablet|unknown.
+        #[arg(long)]
+        form_factor: Option<String>,
+        /// Category override: bare-metal|vm|container|unknown.
+        #[arg(long)]
+        virtualization: Option<String>,
+        /// Category override: none-detected|automation-detected|unknown.
+        #[arg(long)]
+        automation: Option<String>,
+        /// Category override: keyboard-pointer|touch|mixed|unknown.
+        #[arg(long)]
+        input_capability: Option<String>,
+        /// Output path for the signed document (stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a signed device-check document against pinned issuer
+    /// anchors and this verifier's audience. Prints JSON
+    /// (bhote.attest_verify.v1); exit 0 when valid, 1 when refused.
+    Verify {
+        /// Signed device-check document file, or `-` for stdin.
+        #[arg(long)]
+        file: String,
+        /// Pinned issuer did:key (repeatable, at least one required;
+        /// there is no default trust anchor).
+        #[arg(long, required = true)]
+        anchor: Vec<String>,
+        /// This verifier's service identifier; must match the
+        /// document's declared audience.
+        #[arg(long)]
+        audience: String,
+        /// Expected declared purpose, when the verifier requires one.
+        #[arg(long)]
+        purpose: Option<String>,
+        /// Expected verifier challenge token.
+        #[arg(long)]
+        nonce: Option<String>,
+        /// Expected registry/exception reference.
+        #[arg(long)]
+        exception_ref: Option<String>,
     },
 }
 
@@ -2314,6 +2403,122 @@ fn cmd_exceptions(cmd: ExceptionsCmd) -> Result<ExitCode> {
     }
 }
 
+#[cfg(feature = "attest")]
+fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
+    match cmd {
+        AttestCmd::Issue {
+            key_file,
+            purpose,
+            audience,
+            consent,
+            nonce,
+            exception_ref,
+            ttl_secs,
+            platform,
+            form_factor,
+            virtualization,
+            automation,
+            input_capability,
+            out,
+        } => {
+            let identity = attest::load_identity(&key_file)?;
+            let mut checks = attest::Checks::detect();
+            if let Some(v) = platform {
+                checks.platform = v;
+            }
+            if let Some(v) = form_factor {
+                checks.form_factor = v;
+            }
+            if let Some(v) = virtualization {
+                checks.virtualization = v;
+            }
+            if let Some(v) = automation {
+                checks.automation = v;
+            }
+            if let Some(v) = input_capability {
+                checks.input_capability = v;
+            }
+            let draft = attest::Draft {
+                purpose,
+                audience,
+                checks,
+                nonce,
+                exception_ref,
+                ttl_secs,
+            };
+            let iat = exceptions::now_unix();
+            // The consent text is user-visible before anything is
+            // signed, and the signed bytes embed this exact text.
+            let text = attest::consent_text(
+                &draft.purpose,
+                &draft.audience,
+                &draft.checks,
+                iat + draft.ttl_secs,
+            );
+            eprintln!("issuer: {}", identity.did());
+            eprintln!("consent text: {text}");
+            if !consent {
+                eprintln!(
+                    "refusing to sign without --consent: re-run with --consent \
+                     only if you agree to the text above"
+                );
+                return Ok(ExitCode::from(2));
+            }
+            let bytes = attest::issue(&identity, &draft, iat)?;
+            if let Some(path) = out {
+                fs::write(&path, &bytes)
+                    .with_context(|| format!("write attestation {}", path.display()))?;
+                eprintln!("wrote {}", path.display());
+            } else {
+                println!("{}", String::from_utf8_lossy(&bytes));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AttestCmd::Verify {
+            file,
+            anchor,
+            audience,
+            purpose,
+            nonce,
+            exception_ref,
+        } => {
+            let bytes = if file == "-" {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut buf)
+                    .context("read attestation from stdin")?;
+                buf
+            } else {
+                fs::read(&file).with_context(|| format!("read attestation {file}"))?
+            };
+            let anchors: Vec<&str> = anchor.iter().map(String::as_str).collect();
+            let expect = attest::Expect {
+                audience,
+                purpose,
+                nonce,
+                exception_ref,
+            };
+            match attest::verify(&bytes, &anchors, &expect, exceptions::now_unix()) {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema": "bhote.attest_verify.v1",
+                            "ok": false,
+                            "error": format!("{err:#}"),
+                        }))?
+                    );
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+    }
+}
+
 fn cmd_pack(
     config: PathBuf,
     bus: Option<PathBuf>,
@@ -2956,6 +3161,8 @@ fn main() -> ExitCode {
             paths,
         } => cmd_scan_yara(rules, timeout_secs, strict, paths),
         Cmd::Exceptions { cmd } => cmd_exceptions(cmd),
+        #[cfg(feature = "attest")]
+        Cmd::Attest { cmd } => cmd_attest(cmd),
         Cmd::ScanInjection {
             input,
             command,
