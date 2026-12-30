@@ -66,6 +66,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `web-check` | Beacon-URL shape + CNAME-cloaking check, JSON out, exit 2 when flagged (docs/WEB-FINGERPRINT.md) |
 | `heartbeat` | NDJSON heartbeat, `--watch`, dead-man `--check-stale` |
 | `classify` | Access-event genuine/suspicious/malicious classifier |
+| `correlate` | Runtime correlation (Wave 8): per-PID fingerprint sweep + egress/input/cloaked in a sliding window, NDJSON alerts |
 | `pack` | Many dogs, shared bus, quorum alarm |
 | `delete-guard watch\|status` | Mass-delete burst guard |
 | `gate` | Pre-install artifact gate: allow/warn/block |
@@ -98,6 +99,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
 - [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md) — Wave 7 web fingerprint guards: browser-probe sources, beacon URLs, CNAME cloaking
+- [docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md) — Wave 8 runtime correlation: per-PID sweep accumulation, egress/input/cloaked escalation, eBPF bridge
 - [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow
 - [SECURITY.md](SECURITY.md) — vulnerability reporting, security invariants, and boundaries
@@ -552,6 +554,43 @@ bhote ebpf-watch --map-pin /sys/fs/bpf/bhote_events --fault-threshold 1000 --rea
 # Offline / piped NDJSON evaluation (no BPF map required)
 printf '{"pid":42,"kind":"fault","value":1000}\n' | bhote ebpf-watch --eval - --fault-threshold 1000 --strict
 ```
+
+Wave 8 correlation kinds feed the runtime correlator in both modes:
+`--eval` lines with a runtime `kind` (`fingerprint_read`, `egress`,
+`input_access`, `beacon`, `cloaked_egress`, …) carry the
+`bhote.runtime_event.v1` shape, and the ring buffer gains wire kinds
+4–12 (fingerprint read by source-table index, egress, cloaked
+egress, beacon, pre-login telemetry, input access, persistent-token
+write, canary hit, process exit). `--window-secs` sets the
+accumulation window; `--strict` exits 1 on threshold or correlation
+alerts. Opening a pinned map unprivileged fails loud, never as a
+silent empty watch. See
+[docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md).
+
+## Runtime correlation (`bhote correlate`, Wave 8)
+Per-PID fingerprint-sweep accumulation over a sliding window
+(default 300 s) from NDJSON runtime events
+(`bhote.runtime_event.v1`: `fingerprint_read` by source id or
+attributed path, `egress`, `cloaked_egress`, `beacon`,
+`pre_login_telemetry`, `input_access`, `persistent_token_write`,
+`canary_hit`, `process_exit`), NDJSON alerts out
+(`bhote.runtime_correlation.v1`). The core is not feature-gated and
+needs no privilege over recorded/piped events; live producers
+(fanotify watch, eBPF bridge) are the privileged part. Scoring runs
+through `bhote classify` (same weights and 30/70 thresholds) plus
+runtime floors: an observed sweep alone (≥4 distinct sources with
+weight ≥40, or ≥3 stable IDs, one PID, one window) is at least
+suspicious, and a sweep corroborated in-window by unallowlisted
+egress, input access, cloaked egress, a fat beacon, or pre-login
+telemetry is malicious. Five category fields do not make a sweep;
+egress/input with no identity context does not alert here; a canary
+hit is decisive. Alerts fire once per escalation and re-arm when
+the window drains. Unknown kinds/sources/fields and unattributable
+reads are rejected, never silently dropped. `--fail-on
+malicious|suspicious|never` (default malicious) or `--strict` (any
+alert) controls the exit code. Fixture:
+`fixtures/runtime_correlation.ndjson`. See
+[docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md).
 
 ## Workspace Crates & Host Audit / Posture
 

@@ -35,6 +35,7 @@ mod resource_watch;
 mod checkpoint;
 mod fingerprint_mask;
 mod web_fingerprint;
+mod runtime_correlation;
 mod watch;
 mod ported;
 
@@ -359,6 +360,24 @@ enum Cmd {
         /// Exit 1 at/above: malicious|suspicious|never.
         #[arg(long, default_value = "malicious", value_parser = ["malicious", "suspicious", "never"])]
         fail_on: String,
+    },
+    /// Runtime correlation (Wave 8): NDJSON runtime events in
+    /// (fingerprint_read/egress/input_access/beacon/cloaked_egress/…),
+    /// per-PID sweep accumulation in a sliding window, NDJSON
+    /// bhote.runtime_correlation.v1 alerts out. Sweep alone is
+    /// suspicious; sweep + egress/input/cloaked in-window is
+    /// malicious. See docs/RUNTIME-CORRELATION.md.
+    Correlate {
+        /// Input NDJSON file (default stdin).
+        #[arg(long)] input: Option<PathBuf>,
+        /// Sliding accumulation window in seconds.
+        #[arg(long, default_value_t = runtime_correlation::DEFAULT_WINDOW_SECS)]
+        window_secs: f64,
+        /// Exit 1 at/above: malicious|suspicious|never.
+        #[arg(long, default_value = "malicious", value_parser = ["malicious", "suspicious", "never"], conflicts_with = "strict")]
+        fail_on: String,
+        /// Exit 1 on any alert (fail-on suspicious).
+        #[arg(long)] strict: bool,
     },
     /// Pack mode: many guardian dogs, quorum alarm, peer heartbeats.
     /// With no subcommand, prints the verdict once; `--watch` runs the
@@ -687,9 +706,15 @@ enum Cmd {
         /// Stop watching after this many seconds (omit to run until killed).
         #[arg(long)]
         duration_secs: Option<u64>,
-        /// Exit 1 if any PID crosses a threshold.
+        /// Exit 1 if any PID crosses a threshold or a runtime
+        /// correlation alert fires.
         #[arg(long)]
         strict: bool,
+        /// Runtime-correlation accumulation window in seconds
+        /// (Wave 8; applies to correlation event kinds in --eval
+        /// and the ring buffer).
+        #[arg(long, default_value_t = runtime_correlation::DEFAULT_WINDOW_SECS)]
+        window_secs: f64,
     },
     /// Audit (and optionally repair) AI-agent permission/settings configs
     /// (~/.claude, ~/.cece, ~/.config/opencode) against a capability policy.
@@ -2754,6 +2779,8 @@ fn main() -> ExitCode {
             heartbeat::run(heartbeat::Opts { watch, interval_secs: interval, count, trap_dir, scan_dir, out, check_stale, max_age_secs: max_age })
         }
         Cmd::Classify { input, fail_on } => classify::cmd_classify(input, fail_on),
+        Cmd::Correlate { input, window_secs, fail_on, strict } =>
+            runtime_correlation::cmd_correlate(input, window_secs, fail_on, strict),
         Cmd::Pack { config, bus, watch, interval, count, action } =>
             cmd_pack(config, bus, watch, interval, count, action),
         Cmd::DeleteGuard { action } => match action {
@@ -2956,11 +2983,12 @@ fn main() -> ExitCode {
             read_mb,
             duration_secs,
             strict,
+            window_secs,
         } => {
             let read_bytes = read_mb.saturating_mul(1024 * 1024);
             match (map_pin, eval) {
                 (_, Some(input)) => {
-                    ebpf::eval_ndjson(&input, fault_threshold, read_bytes, strict)
+                    ebpf::eval_ndjson(&input, fault_threshold, read_bytes, strict, window_secs)
                 }
                 (Some(pin), None) => ebpf::watch_pinned_ringbuf(
                     &pin,
@@ -2968,6 +2996,7 @@ fn main() -> ExitCode {
                     read_bytes,
                     duration_secs,
                     strict,
+                    window_secs,
                 ),
                 (None, None) => Err(anyhow::anyhow!(
                     "ebpf-watch requires either --map-pin <path> or --eval <file|->"

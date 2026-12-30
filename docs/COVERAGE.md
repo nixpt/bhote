@@ -139,6 +139,23 @@ LINUX-GUARDS.md. Static detection also cannot see constructed or
 obfuscated source strings; that limit applies to every `detected`
 row.
 
+## Runtime correlation (Wave 8)
+
+Wave 8 adds no source kinds and changes no bucket above: it is the
+runtime consumer of the same 60-source table. `bhote correlate`
+accumulates per-PID `fingerprint_read` events (by source id or
+path attributed through the shared needle table) in a sliding
+window and escalates on in-window egress/input/cloaked/beacon/
+pre-login corroboration, scored through `bhote classify`; the
+eBPF bridge (`--features ebpf`) feeds it from `--eval` NDJSON and
+ring-buffer wire kinds 4–12. Every `detected` row above is
+therefore also runtime-correlatable *if a producer emits its
+reads* — that conditional is the honest limit: correlation
+coverage is producer coverage (fanotify/eBPF visibility,
+attributable paths, exit events for PID reuse), not a new
+detection claim per source. See
+[RUNTIME-CORRELATION.md](RUNTIME-CORRELATION.md).
+
 ## Keeping this honest
 
 `scripts/test_validate_registry.py` recomputes the count line from
