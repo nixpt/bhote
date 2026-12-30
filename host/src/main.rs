@@ -13,6 +13,7 @@ mod heartbeat;
 mod classify;
 mod pack;
 mod delete_guard;
+mod gate;
 mod quarantine;
 mod report;
 mod session;
@@ -312,6 +313,22 @@ enum Cmd {
     DeleteGuard {
         #[command(subcommand)]
         action: DeleteGuardCmd,
+    },
+    /// Install gate (Play Protect for Linux): hash, scan, classify, and
+    /// verdict allow/warn/block for a tarball, AppImage, binary, or dir
+    /// before install. NDJSON findings + verdict; exit 0 allow, 2 warn, 1 block.
+    Gate {
+        /// Artifact to gate: .tar/.tar.gz/.tgz, .AppImage, binary, or directory.
+        artifact: PathBuf,
+        /// Pinned SHA-256 the artifact must match.
+        #[arg(long)]
+        expect_sha256: Option<String>,
+        /// Quarantine the artifact file when the verdict is block.
+        #[arg(long)]
+        quarantine_on_block: bool,
+        /// Override quarantine vault directory.
+        #[arg(long)]
+        vault: Option<PathBuf>,
     },
     /// Render a bhote JSON report as text, CSV, HTML, or SVG (via `noonoo`).
     Report {
@@ -1536,6 +1553,37 @@ fn cmd_trap(action: TrapCmd) -> Result<ExitCode> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_gate(
+    artifact: PathBuf,
+    expect_sha256: Option<String>,
+    quarantine_on_block: bool,
+    vault: Option<PathBuf>,
+) -> Result<ExitCode> {
+    let mut verdict = gate::gate(&artifact, expect_sha256.as_deref())?;
+    for f in &verdict.findings {
+        println!("{}", serde_json::to_string(f)?);
+    }
+    if verdict.verdict == "block" && quarantine_on_block && artifact.is_file() {
+        let vdir = match vault {
+            Some(v) => v,
+            None => quarantine::default_vault_dir()?,
+        };
+        let rec = quarantine::quarantine_file(
+            &artifact,
+            &vdir,
+            &format!("install gate block, score {}", verdict.score),
+        )?;
+        verdict.quarantine_id = Some(rec.id);
+    }
+    println!("{}", serde_json::to_string(&verdict)?);
+    Ok(match verdict.verdict.as_str() {
+        "allow" => ExitCode::SUCCESS,
+        "warn" => ExitCode::from(2),
+        _ => ExitCode::from(1),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
@@ -2112,6 +2160,12 @@ fn main() -> ExitCode {
                 delete_guard::cmd_status(&delete_guard::Config::from_env(root))
             }
         },
+        Cmd::Gate {
+            artifact,
+            expect_sha256,
+            quarantine_on_block,
+            vault,
+        } => cmd_gate(artifact, expect_sha256, quarantine_on_block, vault),
         Cmd::Report {
             input,
             format,
