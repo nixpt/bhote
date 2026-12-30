@@ -6,7 +6,9 @@ use noonoo::geometry::Size;
 use noonoo::layout::MetricShaper;
 use noonoo::svg::{WriteOptions, to_svg};
 use noonoo::ttf::{Font, FontSet, FontSetShaper, OutlineGlyphs};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -89,6 +91,125 @@ pub fn render_csv(val: &Value) -> String {
         ));
     }
     out
+}
+
+
+fn sarif_level(severity: &str) -> &'static str {
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" | "high" => "error",
+        "medium" => "warning",
+        "low" | "info" => "note",
+        _ => "warning",
+    }
+}
+
+fn uri_escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn finding_fingerprint(f: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(str_field(f, "kind").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(str_field(f, "path").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(str_field(f, "evidence").as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Render a bhote report as SARIF 2.1.0 for GitHub code scanning and other
+/// SARIF consumers. Rules are deduplicated by finding kind; every finding
+/// carries a stable fingerprint derived from kind/path/evidence.
+pub fn render_sarif(val: &Value) -> String {
+    let ok = report_ok(val);
+    let list = findings(val);
+    let mut rules: BTreeMap<String, Value> = BTreeMap::new();
+    let mut results = Vec::with_capacity(list.len());
+    for f in list {
+        let raw_kind = str_field(f, "kind").trim();
+        let rule_id = if raw_kind.is_empty() {
+            "bhote.finding"
+        } else {
+            raw_kind
+        };
+        let severity = str_field(f, "severity");
+        let evidence = str_field(f, "evidence");
+        let path = str_field(f, "path");
+        let message = if evidence.is_empty() {
+            format!("{rule_id}: {path}")
+        } else if path.is_empty() {
+            evidence.to_string()
+        } else {
+            format!("{evidence} ({path})")
+        };
+        rules.entry(rule_id.to_string()).or_insert_with(|| {
+            json!({
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": { "text": rule_id },
+                "defaultConfiguration": { "level": sarif_level(severity) },
+                "properties": { "severity": severity }
+            })
+        });
+        let mut result = json!({
+            "ruleId": rule_id,
+            "level": sarif_level(severity),
+            "message": { "text": message },
+            "partialFingerprints": { "bhote/v1": finding_fingerprint(f) },
+            "properties": {
+                "severity": severity,
+                "kind": raw_kind,
+                "path": path
+            }
+        });
+        if !path.is_empty() {
+            let mut location = json!({
+                "physicalLocation": {
+                    "artifactLocation": { "uri": uri_escape(path) }
+                }
+            });
+            if let Some(line) = f.get("line").and_then(Value::as_u64).filter(|n| *n > 0) {
+                location["physicalLocation"]["region"] = json!({ "startLine": line });
+            }
+            result["locations"] = json!([location]);
+        }
+        results.push(result);
+    }
+    let rules: Vec<Value> = rules.into_values().collect();
+    let doc = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "bhote",
+                    "informationUri": "https://github.com/nixpt/bhote",
+                    "rules": rules
+                }
+            },
+            "invocations": [{
+                "executionSuccessful": ok,
+                "exitCode": if ok { 0 } else { 1 }
+            }],
+            "results": results
+        }]
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub fn render_html(val: &Value) -> String {
@@ -184,4 +305,40 @@ pub fn render_svg_from_html(html: &str, font_path: Option<&Path>) -> Result<Stri
     let size = Size::new(960.0, (content_h + 24.0).ceil());
     let opts = WriteOptions::default();
     Ok(to_svg(&list, size, &opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarif_dedups_rules_and_maps_severity() {
+        let val = json!({
+            "ok": false,
+            "findings": [
+                {"severity": "critical", "kind": "hidden_elf", "path": "/tmp/a.so", "evidence": "ELF", "line": 3},
+                {"severity": "high", "kind": "hidden_elf", "path": "/tmp/b.so", "evidence": "ELF"},
+                {"severity": "medium", "kind": "obfuscated_exec", "path": "space name.js", "evidence": "eval("}
+            ]
+        });
+        let doc: Value = serde_json::from_str(&render_sarif(&val)).unwrap();
+        assert_eq!(doc["version"], "2.1.0");
+        let run = &doc["runs"][0];
+        assert_eq!(run["tool"]["driver"]["name"], "bhote");
+        assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 2);
+        let results = run["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["level"], "error");
+        assert_eq!(results[2]["level"], "warning");
+        assert_eq!(results[2]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "space%20name.js");
+        assert_eq!(results[0]["partialFingerprints"]["bhote/v1"].as_str().unwrap().len(), 64);
+        assert_eq!(run["invocations"][0]["executionSuccessful"], false);
+    }
+
+    #[test]
+    fn sarif_empty_findings_is_success() {
+        let doc: Value = serde_json::from_str(&render_sarif(&json!({"ok": true, "findings": []}))).unwrap();
+        assert_eq!(doc["runs"][0]["results"].as_array().unwrap().len(), 0);
+        assert_eq!(doc["runs"][0]["invocations"][0]["executionSuccessful"], true);
+    }
 }

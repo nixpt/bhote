@@ -157,6 +157,9 @@ enum Cmd {
         /// Write CSV findings export to this path.
         #[arg(long)]
         csv: Option<PathBuf>,
+        /// Write SARIF 2.1.0 findings to this path (for code scanning upload).
+        #[arg(long)]
+        sarif: Option<PathBuf>,
         /// Optional TTF font for `noonoo` outlined-glyph SVG rendering.
         #[arg(long)]
         font: Option<PathBuf>,
@@ -726,12 +729,14 @@ fn cmd_profile_diff(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_report(
     input: String,
     format: String,
     html: Option<PathBuf>,
     svg: Option<PathBuf>,
     csv: Option<PathBuf>,
+    sarif: Option<PathBuf>,
     font: Option<PathBuf>,
     strict: bool,
 ) -> Result<ExitCode> {
@@ -761,6 +766,11 @@ fn cmd_report(
             .with_context(|| format!("write {}", cp.display()))?;
         wrote_file = true;
     }
+    if let Some(sp) = sarif {
+        fs::write(&sp, report::render_sarif(&val))
+            .with_context(|| format!("write {}", sp.display()))?;
+        wrote_file = true;
+    }
 
     if !wrote_file {
         match format.as_str() {
@@ -768,7 +778,8 @@ fn cmd_report(
             "csv" => print!("{}", report::render_csv(&val)),
             "html" => println!("{html_doc}"),
             "svg" => println!("{}", report::render_svg_from_html(&html_doc, font.as_deref())?),
-            other => bail!("unknown report format `{other}` (expected text|csv|html|svg)"),
+            "sarif" => println!("{}", report::render_sarif(&val)),
+            other => bail!("unknown report format `{other}` (expected text|csv|html|svg|sarif)"),
         }
     }
 
@@ -838,9 +849,10 @@ fn main() -> ExitCode {
             html,
             svg,
             csv,
+            sarif,
             font,
             strict,
-        } => cmd_report(input, format, html, svg, csv, font, strict),
+        } => cmd_report(input, format, html, svg, csv, sarif, font, strict),
     };
     match res {
         Ok(code) => code,
