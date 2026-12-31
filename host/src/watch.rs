@@ -573,12 +573,13 @@ struct Watcher<'a> {
 }
 
 /// Which targets to watch, and which wanted paths do not exist.
-fn wanted_targets(opts: &Opts) -> Result<(Vec<Target>, Vec<PathBuf>)> {
+/// `root` is `/` except in tests.
+fn wanted_targets(opts: &Opts, root: &Path) -> Result<(Vec<Target>, Vec<PathBuf>)> {
     if opts.paths.is_empty() {
         if opts.set == Set::OtherApps {
             return Ok((Vec::new(), Vec::new()));
         }
-        let (mut targets, missing) = watch_sources::default_targets(Path::new("/"));
+        let (mut targets, missing) = watch_sources::default_targets(root);
         if opts.permission {
             // Holding up every program that looks up a timezone would
             // measure the wrong thing, on the whole machine.
@@ -840,7 +841,7 @@ impl<'a> Watcher<'a> {
             }
         }
         if self.opts.paths.is_empty()
-            && let Ok((targets, _)) = wanted_targets(self.opts)
+            && let Ok((targets, _)) = wanted_targets(self.opts, Path::new("/"))
         {
             let known: HashSet<PathBuf> = self
                 .watched
@@ -1426,7 +1427,7 @@ fn run_to(opts: &Opts, out: &mut dyn FnMut(Value)) -> Result<Summary> {
         bail!("--allow-pid must be a positive pid (0 marks unattributed events, not a reader)");
     }
     require_root(unsafe { libc::geteuid() })?;
-    let (targets, missing) = wanted_targets(opts)?;
+    let (targets, missing) = wanted_targets(opts, Path::new("/"))?;
     run_targets(opts, targets, missing, out)
 }
 
@@ -1573,6 +1574,20 @@ mod tests {
             }
             .saw_activity()
         );
+    }
+
+    /// However many devices a machine has, the default set stays
+    /// bounded, and the cut takes routine sources before hardware IDs.
+    #[test]
+    fn default_set_is_bounded() {
+        let s = Scratch::new("bounded");
+        s.file("etc/machine-id", "made up\n");
+        for i in 0..MAX_DEFAULT_TARGETS + 50 {
+            s.file(&format!("sys/bus/pci/devices/{i}/config"), "");
+        }
+        let (targets, _) = wanted_targets(&Opts::default(), &s.0).unwrap();
+        assert_eq!(targets.len(), MAX_DEFAULT_TARGETS);
+        assert_eq!(targets[0].source, "machine_id");
     }
 
     #[test]
