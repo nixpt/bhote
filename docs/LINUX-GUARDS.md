@@ -95,7 +95,7 @@ sweep scoring. Everything marked **new** below is a gap.
 
 | Capability | Linux source | Existing | New guard |
 |---|---|---|---|
-| Router ID (gateway MAC) | route + ARP tables `/proc/net/arp`, netlink | egress allowlist | net namespace with no route to LAN gateway in strict profile (egress proxy is the only exit — already the design; veth/nft wiring pending); scanner pattern `proc/net/arp` |
+| Router ID (gateway MAC) | route + ARP tables `/proc/net/arp`, netlink | egress allowlist | net namespace with no route to LAN gateway in strict profile (egress proxy is the only exit); scanner pattern `proc/net/arp` |
 | Adapter MACs + prefixes | `getifaddrs`, `/sys/class/net/*/address` | — | netns hides real interfaces; scanner patterns `class/net`, `getifaddrs` |
 | DNS resolvers | `/etc/resolv.conf` | egress proxy resolves | normalize bind generic resolv.conf pointing at proxy resolver; scanner pattern |
 | Proxy in use | Electron `resolveProxy`, `*_PROXY` env | egress proxy | env scrub proxy vars |
@@ -251,8 +251,8 @@ Status: implemented as the `fingerprint_mask` profile fragment +
 `bhote fingerprint-mask show|materialize` (see
 [FINGERPRINT-MASK.md](FINGERPRINT-MASK.md)). Landlock allowlist
 exclusion enforces the masks; normalize bind-mounts/UTS hostname
-wait for a zandbox bind API and the netns half waits for egress
-veth/nft wiring — originals are denied meanwhile, not faked.
+wait for a zandbox bind API — originals are denied meanwhile, not
+faked. The netns half is in place (see [EGRESS.md](EGRESS.md)).
 
 - Scope: named `fingerprint-mask` profile fragment: Landlock/
   bind-mask `/proc/driver`, `/proc/net`, `/sys/class/{dmi,drm,
@@ -262,9 +262,8 @@ veth/nft wiring — originals are denied meanwhile, not faked.
   os-release/resolv.conf/hosts, localtime→UTC, UTS hostname.
   Each mask opt-in with documented breakage. Runtime-denies ~25
   fields Wave 1 only detects.
-- Depends on: Wave 1 (measure before/after), egress veth/nft
-  wiring for the netns half (LAN gateway/MAC fields stay
-  detect-only until then — stated in PR).
+- Depends on: Wave 1 (measure before/after); the netns half came
+  with the egress allowlist.
 - Tests: sandboxed probe binary cannot read masked sources,
   reads normalized values for binds; unmasked profile unchanged;
   doctor reports mask availability; breakage fixtures (display

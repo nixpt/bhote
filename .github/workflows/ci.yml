@@ -26,6 +26,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: host
+      # Ubuntu blocks user namespaces for ordinary users. The egress tests
+      # need them, and would otherwise skip and still show green.
+      - name: Allow user namespaces for the sandbox tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo "BHOTE_REQUIRE_NETNS=1" >> "$GITHUB_ENV"
       - name: Test bhote-host
         run: cargo test --manifest-path host/Cargo.toml
       - name: Clippy bhote-host

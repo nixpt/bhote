@@ -36,11 +36,14 @@ CLI package, or AI-agent PR can ship:
      - Obfuscation / remote-eval: `eval(`, `new Function(`, `atob(`, `Buffer.from(`, `base64`
      - Outbound / remote-enable indicators: `https://`, `http://`, `wss://`, `ws://`, `fetch(`, `XMLHttpRequest`, `curl `
 
-3. **Egress Guard (next slice)**
-   - Wrap app in `zandbox` `net_ns: true` (no route = exfiltration impossible).
-   - Allowlist mode: `net_ns` + veth gateway + tiny host-side HTTP CONNECT / TLS-SNI
-     domain proxy (since `nftables` filters IPs/CIDRs, not rotating CDN hostnames).
-   - Log every connection with `{ process, domain, ip, bytes_out, allowed }`.
+3. **Egress Guard** ([EGRESS.md](EGRESS.md))
+   - Wrap app in `zandbox` `net_ns: true` (no route out; Unix sockets on disk are
+     a separate door, closed by seccomp).
+   - Allowlist mode: a net namespace whose only exit is a host-side HTTP CONNECT
+     proxy that matches names. The listener is made inside the namespace and
+     served from outside it, so no root, veth pair or `nftables` is involved.
+   - Log every connection with `{ host, port, allowed, bytes_sent, bytes_received }`,
+     warn on large uploads, and optionally stop at a total.
 
 4. **Runtime Watch (optional privileged host daemon seam)**
    - Use **Landlock deny-by-default** (`--allow-ro` allowlist mode) for paths apps
@@ -100,7 +103,7 @@ CLI package, or AI-agent PR can ship:
 ## Enforcement Profile (`zandbox >= 0.2.0`)
 Strict fail-closed defaults emitted by `capsules/profile_emit.crush` and enforced
 by `host/` (`bhote`):
-- `net_ns: true` (default-off; domain allowlist uses host proxy)
+- `net_ns: true` (no route out; a domain allowlist goes through the host proxy)
 - `readonly_root: true`, `allow_write: [app_data_dir]` (or explicit `allow_read`
   allowlist via `--allow-ro` so `deny_read` paths stay strictly blocked under Landlock)
 - `deny_read: ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi", "/dev/tpm0", "/dev/tpmrm0"]`

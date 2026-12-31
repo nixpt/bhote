@@ -47,6 +47,9 @@ const KNOWN_FIELDS: &[&str] = &[
     "net_ns",
     "egress_mode",
     "allow_egress",
+    "upload_warn_mb",
+    "upload_limit_mb",
+    "allow_unix_sockets",
     "readonly_root",
     "allow_read",
     "allow_write",
@@ -160,8 +163,11 @@ fn path_widening(
 fn seccomp_rank(mode: &str) -> Result<u8> {
     match mode {
         "off" | "none" => Ok(0),
-        "default" => Ok(1),
-        "strict" | "application" => Ok(2),
+        // zandbox's application set is the default one plus every socket
+        // call, so it is the looser of the two.
+        "application" => Ok(1),
+        "default" => Ok(2),
+        "strict" => Ok(3),
         other => bail!("unknown seccomp mode `{other}` in profile"),
     }
 }
@@ -342,6 +348,40 @@ fn compare_field(
             widened.extend(w);
             narrowed.extend(n);
         }
+        "upload_limit_mb" | "upload_warn_mb" => {
+            // Absent means no limit, and the built-in warning size. Zero
+            // turns the warning off.
+            let is_limit = key == "upload_limit_mb";
+            let effective = |obj: &Map<String, Value>| -> Result<u64> {
+                let value = match obj.get(key) {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("profile field `{key}` must be a non-negative integer")
+                    })?),
+                };
+                Ok(match value {
+                    None if is_limit => u64::MAX,
+                    None => crate::egress_run::DEFAULT_WARN_MB,
+                    Some(0) if !is_limit => u64::MAX,
+                    Some(n) => n,
+                })
+            };
+            let what = if is_limit { "limit" } else { "warning" };
+            match effective(after)?.cmp(&effective(before)?) {
+                std::cmp::Ordering::Greater => {
+                    push_widen!(format!("upload {what} raised or removed"))
+                }
+                std::cmp::Ordering::Less => push_narrow!(format!("upload {what} added or lowered")),
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        "allow_unix_sockets" => match (bool_field(before, key)?, bool_field(after, key)?) {
+            (false, true) => push_widen!(
+                "Unix sockets allowed: a host service can send data past the allowlist".into()
+            ),
+            (true, false) => push_narrow!("Unix sockets refused".into()),
+            _ => {}
+        },
         "drop_capabilities" => {
             // Despite the name, this is the `keep` allowlist passed to
             // zandbox: an empty list drops every capability.
@@ -839,5 +879,34 @@ mod tests {
         let parsed: Value = serde_json::from_str(&to_json(&r)).unwrap();
         assert_eq!(parsed["schema"], "bhote.profile_diff.v1");
         assert_eq!(parsed["ok"], false);
+    }
+
+    #[test]
+    fn upload_and_socket_settings_widen_and_narrow() {
+        let with = |fields: Value| {
+            let mut p = base();
+            for (k, v) in fields.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        for (before, after) in [
+            (json!({"upload_limit_mb": 10}), json!({"upload_limit_mb": 20})),
+            (json!({"upload_limit_mb": 10}), json!({})),
+            (json!({}), json!({"upload_warn_mb": 0})),
+            (json!({"upload_warn_mb": 10}), json!({})),
+            (json!({}), json!({"allow_unix_sockets": true})),
+            // Same system calls plus sockets.
+            (json!({"seccomp": "default"}), json!({"seccomp": "application"})),
+        ] {
+            let r = diff_profiles(&with(before.clone()), &with(after.clone())).unwrap();
+            assert_eq!(r.widened.len(), 1, "{before} -> {after}: {r:?}");
+            assert!(r.narrowed.is_empty());
+            let r = diff_profiles(&with(after.clone()), &with(before.clone())).unwrap();
+            assert_eq!(r.narrowed.len(), 1, "{after} -> {before}: {r:?}");
+            assert!(r.widened.is_empty());
+        }
+        let bad = with(json!({"upload_limit_mb": "lots"}));
+        assert!(diff_profiles(&base(), &bad).is_err());
     }
 }

@@ -19,9 +19,9 @@
 //! than a bind), `materialize` writes the generic files for a
 //! bind-capable launcher (e.g. systemd `BindReadOnlyPaths=`), and
 //! `doctor` reports the gap instead of faking it. The netns half
-//! (gateway MAC, adapter MACs/IP ranges via netlink) likewise waits
-//! for the egress veth/nft wiring; masking `/sys/class/net` is
-//! available opt-in but does not hide interfaces from netlink.
+//! (gateway MAC, adapter MACs/IP ranges via netlink) comes from
+//! `net_ns: true`; `/sys/class/net` is the host's mount and still
+//! lists its adapters unless the opt-in mask covers it.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -154,7 +154,7 @@ pub const MASKS: &[Mask] = &[
         id: "net-interfaces",
         paths: &["/sys/class/net"],
         closes: "adapter MAC addresses and interface types (sysfs view only)",
-        breakage: "interface enumeration via sysfs fails; netlink still lists interfaces until the egress veth/nft netns wiring lands, so this is partial by design",
+        breakage: "interface enumeration via sysfs fails; netlink is closed separately, by net_ns: true",
         default_on: false,
     },
     Mask {
@@ -593,7 +593,7 @@ pub fn fragment_json(spec: &FingerprintMaskSpec) -> Result<serde_json::Value> {
         "deny_read": denied_paths(spec)?,
         "normalize_binds": if spec.normalize { serde_json::json!(NORMALIZE_BINDS) } else { serde_json::json!([]) },
         "generic_hostname": GENERIC_HOSTNAME,
-        "enforcement": "Landlock read-allowlist exclusion via bhote run (requires --allow-ro/profile allow_read not covering any deny_read path; readonly_root cannot subtract). Normalize bind-mounts and UTS sethostname wait for a zandbox bind API: originals are denied meanwhile and `fingerprint-mask materialize` writes the generic files for a bind-capable launcher. Netns MAC/gateway hiding waits for egress veth/nft wiring.",
+        "enforcement": "Landlock read-allowlist exclusion via bhote run (requires --allow-ro/profile allow_read not covering any deny_read path; readonly_root cannot subtract). Normalize bind-mounts and UTS sethostname wait for a zandbox bind API: originals are denied meanwhile and `fingerprint-mask materialize` writes the generic files for a bind-capable launcher. Netlink and /proc/net show only loopback with net_ns: true; /sys/class/net needs the net-interfaces mask.",
     }))
 }
 
