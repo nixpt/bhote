@@ -156,6 +156,23 @@ attributable paths, exit events for PID reuse), not a new
 detection claim per source. See
 [RUNTIME-CORRELATION.md](RUNTIME-CORRELATION.md).
 
+## Live reads (`bhote watch`)
+
+`bhote watch` sees 30 of the 60 sources as they are read, because
+those 30 are files on Linux. Of the rest, 12 are environment
+variables, library calls, D-Bus requests or files the kernel makes
+anew for every process, and 18 happen inside a web page. The split and
+the reason for each are in `host/src/watch_sources.rs`, where a test
+requires a decision for every source in the table, and in
+[WATCH.md](WATCH.md). It changes no bucket above: seeing a read is not
+denying it.
+
+Files that one app keeps and another reads (`other_app_credentials`,
+`other_app_settings`, `other_app_conversations`) are `watch` kinds and
+not sources in this table. A file name inside a package cannot say
+whether the package owns that file, so only a running reader can be
+judged.
+
 ## Keeping this honest
 
 `scripts/test_validate_registry.py` recomputes the count line from

@@ -194,6 +194,16 @@ pub struct Sweep {
     pub points: u32,
 }
 
+impl Sweep {
+    /// Enough distinct sources with real weight, or several stable
+    /// IDs: a sweep, as opposed to a couple of reads. Five category
+    /// fields (weight 25) deliberately do not qualify. Shared by
+    /// `bhote watch` and `bhote correlate`.
+    pub fn is_sweep(&self) -> bool {
+        (self.count >= 4 && self.weight >= 40) || self.stable_count >= 3
+    }
+}
+
 pub fn weighted_sweep_points(count: usize, weight: u32) -> u32 {
     if count < 2 {
         0

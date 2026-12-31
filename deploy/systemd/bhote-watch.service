@@ -1,5 +1,5 @@
 [Unit]
-Description=bhote fanotify fingerprint-read watch (root pack role)
+Description=bhote fanotify read watch (root pack role)
 # Prerequisite: bhote watch (Wave 5) in the installed binary. Notify-only
 # by default; see docs/WATCH.md before considering --permission.
 After=local-fs.target
@@ -9,12 +9,17 @@ Type=simple
 User=root
 ExecStart=/usr/local/bin/bhote watch
 # fanotify permission/classic mode needs CAP_SYS_ADMIN in the initial
-# user namespace; DAC_READ_SEARCH resolves reader identity. Nothing else.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
-AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+# user namespace. DAC_READ_SEARCH reaches people's home folders to mark
+# apps' files. SYS_PTRACE is what the kernel asks for before it names
+# another user's executable (/proc/<pid>/exe); without it every reader's
+# `exe` is empty and no app can be told from its owner. Nothing is
+# traced. Nothing else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=true
+# Read-only, not hidden: other apps' files live in home folders.
+ProtectHome=read-only
 PrivateTmp=true
 LockPersonality=true
 RestrictSUIDSGID=true
