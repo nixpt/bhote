@@ -691,6 +691,18 @@ fn gate_with_limits(
     for e in &entries {
         scan_entry(e, &mut findings);
     }
+    let files: Vec<crate::scan_theft::File<'_>> = entries
+        .iter()
+        .map(|e| crate::scan_theft::File { name: &e.name, bytes: &e.bytes })
+        .collect();
+    // A small doubt is reported but not counted: added to unrelated
+    // signs it could turn a warning about an honest project into a block.
+    findings.extend(crate::scan_theft::check(&files).into_iter().map(|mut f| {
+        if f.points <= 10 {
+            f.points = 0;
+        }
+        f
+    }));
     if let Some(f) = budget.truncation_finding(path) {
         findings.push(f);
     }
@@ -799,6 +811,19 @@ fn gate_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_credential_doubts_are_shown_but_not_counted() {
+        let d = std::env::temp_dir().join(format!("bhote-gate-doubt-{}", std::process::id()));
+        fs::create_dir_all(d.join(".github/workflows")).unwrap();
+        let y = "on: pull_request_target\njobs:\n  a:\n    steps:\n    - run: echo ${{ github.event.pull_request.title }}\n";
+        fs::write(d.join(".github/workflows/a.yml"), y).unwrap();
+        let v = gate(&d, None).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!((v.verdict.as_str(), v.score), ("allow", 0));
+        assert_eq!(v.findings[0].kind, "exposure_workflow_stranger_text");
+    }
+
 
     fn tmp(name: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("bhote-gate-{}-{name}", std::process::id()));

@@ -26,6 +26,14 @@ mod signing;
 mod trap;
 mod destructive;
 mod env_scrub;
+mod credential_files;
+mod credential_guard;
+mod workflow_yaml;
+mod workflow_shell;
+mod workflow_check;
+mod theft_signs;
+mod install_chain;
+mod scan_theft;
 mod guards;
 mod injection;
 mod safe_exec;
@@ -748,6 +756,16 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// Look for code that steals credentials, or lets others steal them:
+    /// GitHub workflow files and code that starts by itself at install.
+    /// Prints one JSON finding per line and a summary. Exit 0 nothing
+    /// found, 1 theft, 2 a doubt or something bhote could not read.
+    /// See docs/CREDENTIAL-THEFT.md.
+    ScanTheft {
+        /// A repository or unpacked package, or one workflow file.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Evaluate declarative TOML/JSON host-posture policies (process
     /// allow/deny, child-guard, listening-port guard) against live state.
     Posture {
@@ -1089,6 +1107,10 @@ struct ProfileSpec {
     allow_write: Vec<PathBuf>,
     #[serde(default)]
     deny_read: Vec<PathBuf>,
+    /// Logins the program may read (ids in credential_files.rs). Every
+    /// other sign-in file is kept out of its reach.
+    #[serde(default)]
+    allow_credentials: Vec<String>,
     #[serde(default = "default_seccomp")]
     seccomp: String,
     #[serde(default)]
@@ -1211,6 +1233,8 @@ fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
             spec.min_zandbox_version
         );
     }
+    credential_guard::validate_allow(&spec.allow_credentials)
+        .with_context(|| format!("profile {}", path.display()))?;
     egress::validate_profile_egress(&spec.egress_mode, &spec.allow_egress, spec.net_ns)
         .with_context(|| format!("profile {}", path.display()))?;
     if let Some(mask) = &spec.fingerprint_mask {
@@ -1234,6 +1258,22 @@ fn zandbox_version_ok(min: &str) -> bool {
         Some(req) => (0, 2, 0) >= req,
         None => false,
     }
+}
+
+/// Last step before a launch: from here on neither bhote nor the
+/// program can read sign-in files the profile does not allow.
+fn shut_out_credentials(
+    spec: &ProfileSpec,
+    allow_rw: &[PathBuf],
+    allow_ro: &[PathBuf],
+    best_effort: bool,
+) -> Result<()> {
+    let opened: Vec<PathBuf> = [&spec.allow_read, &spec.allow_write, allow_rw, allow_ro]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    credential_guard::shut_out(&spec.allow_credentials, &opened, best_effort)
 }
 
 fn has_ns(spec: &ProfileSpec, name: &str) -> bool {
@@ -1521,6 +1561,7 @@ fn cmd_run(
         }
     }
 
+    shut_out_credentials(&spec, &allow_rw, &allow_ro, best_effort)?;
     let zprofile = build_zandbox_profile(
         &spec,
         &allow_env,
@@ -1626,6 +1667,10 @@ fn cmd_session_run(
         profile_sha256,
     };
     let recorder = session::Session::start(&ledger, &meta)?;
+    if let Err(e) = shut_out_credentials(&spec, &allow_rw, &allow_ro, best_effort) {
+        let _ = recorder.finish(&session::Outcome::failed(format!("{e:#}")));
+        return Err(e);
+    }
     let zprofile = match build_zandbox_profile(
         &spec,
         &allow_env,
@@ -3022,6 +3067,7 @@ fn main() -> ExitCode {
             fix,
             json,
         } => ported::cmd_agent_audit(home, policy, fix, json),
+        Cmd::ScanTheft { path } => scan_theft::run(&path).map(ExitCode::from),
         Cmd::ScanSecrets {
             path,
             vcs,
