@@ -3,6 +3,7 @@
 //! Reads `bhote.zandbox_profile.v1` JSON specs emitted by Crush's
 //! `capsules/profile_emit.crush` and enforces them without private repo deps.
 
+mod app_files;
 mod profile_diff;
 mod doctor;
 mod archive;
@@ -37,6 +38,7 @@ mod fingerprint_mask;
 mod web_fingerprint;
 mod runtime_correlation;
 mod watch;
+mod watch_sources;
 mod ported;
 
 use anyhow::{Context, Result, bail};
@@ -269,16 +271,29 @@ enum Cmd {
         #[command(subcommand)]
         action: TrapCmd,
     },
-    /// Fanotify fingerprint-read watch (root pack role, fail-closed
-    /// unprivileged): NDJSON `fingerprint_read` events with reader
-    /// pid/comm for real /sys + /proc fingerprint sources. Notify-only
-    /// unless --permission (allow-all spike; see docs/WATCH.md).
-    /// Exit 0 quiet (no events, suppressions or overflows), 2 activity
-    /// seen, 1 could not watch.
+    /// Fanotify read watch (root pack role, fail-closed
+    /// unprivileged): NDJSON events with reader pid/comm for real
+    /// fingerprint sources and for one app reading another app's
+    /// files. Notify-only unless --permission (allow-all spike; see
+    /// docs/WATCH.md). Ctrl+C prints the summary. Exit 0 nothing worth
+    /// a warning, 2 warnings (or suppressions, overflows, gaps), 1
+    /// could not watch.
     Watch {
-        /// Path to watch (repeatable; default: fingerprint source set).
-        #[arg(long)]
+        /// Watch only this path (repeatable; replaces the default set).
+        #[arg(long, conflicts_with_all = ["set", "home", "show_routine"])]
         path: Vec<PathBuf>,
+        /// What to watch: fingerprint sources, other apps' files, or both.
+        #[arg(long, value_enum, default_value_t = watch::Set::All)]
+        set: watch::Set,
+        /// Home folder whose apps' files are watched (repeatable;
+        /// default: every person's home folder in /etc/passwd).
+        #[arg(long)]
+        home: Vec<PathBuf>,
+        /// Also print each process's reads of sources that ordinary
+        /// programs use all day (hosts, timezone, CPU model, …), which
+        /// are otherwise only counted.
+        #[arg(long)]
+        show_routine: bool,
         /// Suppress reader pid in notify mode (repeatable; positive;
         /// counted in summary; never applied with --permission).
         #[arg(long)]
@@ -2729,6 +2744,9 @@ fn main() -> ExitCode {
         Cmd::Trap { action } => cmd_trap(action),
         Cmd::Watch {
             path,
+            set,
+            home,
+            show_routine,
             allow_pid,
             permission,
             duration_ms,
@@ -2736,6 +2754,9 @@ fn main() -> ExitCode {
         } => {
             let opts = watch::Opts {
                 paths: path,
+                set,
+                homes: home,
+                show_routine,
                 allow_pid,
                 permission,
                 duration_ms,

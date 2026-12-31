@@ -354,10 +354,7 @@ impl Correlator {
             );
         }
 
-        // A sweep, as opposed to a couple of reads: enough distinct
-        // sources with real weight, or several stable IDs. Five
-        // category fields (weight 25) deliberately do not qualify.
-        let is_sweep = (sweep.count >= 4 && sweep.weight >= 40) || sweep.stable_count >= 3;
+        let is_sweep = sweep.is_sweep();
         let corroborated =
             egress_unallowlisted || input_access || cloaked || beacon_params >= 4 || pre_login;
         if is_sweep && corroborated && score < 70 {

@@ -8,7 +8,7 @@ user, itself sandboxed, with an empty capability set.
 |---|---|---|
 | bhote-trap-check(.timer) | root, CAP_DAC_OVERRIDE+FOWNER | canary decoys in other users' dirs, atime re-arm |
 | bhote-heartbeat(.timer) | root, no caps | reads 0700 root trap dir, appends heartbeat |
-| bhote-watch | root, CAP_SYS_ADMIN+DAC_READ_SEARCH | fanotify fingerprint-read watch; permission/classic mode needs CAP_SYS_ADMIN in the initial user namespace, attribution over other users' reads is root territory. Fail-closed unprivileged |
+| bhote-watch | root, CAP_SYS_ADMIN+DAC_READ_SEARCH+SYS_PTRACE | fanotify read watch; permission/classic mode needs CAP_SYS_ADMIN in the initial user namespace, attribution over other users' reads is root territory, and the kernel names another user's executable only to a holder of SYS_PTRACE (nothing is traced). Home folders are visible read-only. Fail-closed unprivileged |
 | quarantine (CLI) | root when invoked | chmod/vault other users' files |
 | bhote-egress-proxy | bhote, no caps | CONNECT proxy on an unprivileged port needs no privilege |
 | bhote-pack(.timer) | bhote, no caps | periodic `pack check` quorum/stale evaluation, read-only |
