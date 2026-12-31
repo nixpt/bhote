@@ -127,11 +127,12 @@ BindReadOnlyPaths=/home/user/.local/state/bhote/my-app/normalize/os-release:/etc
   gets a denial instead of the generic value. `gethostname(2)`
   likewise still returns the real hostname (UTS namespace exists,
   nothing renames it yet).
-- **Netns half waits for egress veth/nft wiring.** Gateway MAC,
-  adapter MACs/IP ranges, and interface types via netlink are not
-  hidden by file masks. The `proc-net` and `net-interfaces` masks
-  close the file views; the namespace view lands with the egress
-  wiring (see [EGRESS.md](EGRESS.md)), as the design doc states.
+- **The network namespace and the files are two halves.** With
+  `net_ns: true` netlink and `/proc/net` show only loopback, in
+  `proxy_allowlist` profiles too (see [EGRESS.md](EGRESS.md)).
+  `/sys/class/net` still lists the host's adapters and MACs, because
+  `/sys` is the host's mount: that view needs the `net-interfaces`
+  mask.
 - **Syscalls/instructions are not files.** CPUID, `uname`,
   `sysinfo`, `statfs`, `getuid`, clock reads, and home-directory
   age remain classify-only (Wave 4), per the design doc.

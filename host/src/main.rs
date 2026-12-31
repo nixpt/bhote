@@ -9,6 +9,9 @@ mod archive;
 mod exceptions;
 mod inspect;
 mod egress;
+mod egress_meter;
+mod egress_ns;
+mod egress_run;
 mod heartbeat;
 mod classify;
 mod pack;
@@ -93,6 +96,11 @@ enum Cmd {
         /// Explicit opt-out: keep host network namespace instead of net_ns.
         #[arg(long)]
         no_net_ns: bool,
+        /// Append egress events and the final summary to this file instead
+        /// of stderr (profiles with egress_mode=proxy_allowlist). Refused
+        /// inside a directory the program can write to.
+        #[arg(long)]
+        egress_log: Option<PathBuf>,
         /// Non-strict mode: allow kernel features missing on this host
         /// (off by default — fail closed).
         #[arg(long)]
@@ -294,8 +302,9 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         max_events: u64,
     },
-    /// Run the host-side HTTP CONNECT egress allowlist proxy (standalone;
-    /// see docs/EGRESS.md — `run` does not wire it into the net namespace yet).
+    /// Run the host-side HTTP CONNECT egress allowlist proxy on its own.
+    /// Programs choose to use it; to leave them no choice, use `run` with
+    /// an egress_mode=proxy_allowlist profile (docs/EGRESS.md).
     EgressProxy {
         /// Allowlisted destination host[:port] or *.domain[:port] (repeatable, required).
         #[arg(long, required = true)]
@@ -885,6 +894,11 @@ enum SessionCmd {
         /// Explicit opt-out: keep host network namespace instead of net_ns.
         #[arg(long)]
         no_net_ns: bool,
+        /// Append egress events and the final summary to this file instead
+        /// of stderr (profiles with egress_mode=proxy_allowlist). Refused
+        /// inside a directory the program can write to.
+        #[arg(long)]
+        egress_log: Option<PathBuf>,
         /// Non-strict mode: allow kernel features missing on this host.
         #[arg(long)]
         best_effort: bool,
@@ -1081,6 +1095,16 @@ struct ProfileSpec {
     egress_mode: String,
     #[serde(default)]
     allow_egress: Vec<String>,
+    /// Say so once when a run has sent this many MiB (0 = never).
+    #[serde(default)]
+    upload_warn_mb: Option<u64>,
+    /// Send at most this many MiB per run, then close every tunnel.
+    #[serde(default)]
+    upload_limit_mb: Option<u64>,
+    /// Let a `proxy_allowlist` program talk to host services over Unix
+    /// sockets. They ignore the allowlist, so this is off by default.
+    #[serde(default)]
+    allow_unix_sockets: bool,
     #[serde(default)]
     readonly_root: bool,
     #[serde(default)]
@@ -1213,12 +1237,32 @@ fn load_profile_spec(path: &Path) -> Result<ProfileSpec> {
     }
     egress::validate_profile_egress(&spec.egress_mode, &spec.allow_egress, spec.net_ns)
         .with_context(|| format!("profile {}", path.display()))?;
+    validate_upload_fields(&spec).with_context(|| format!("profile {}", path.display()))?;
     if let Some(mask) = &spec.fingerprint_mask {
         // Unknown/conflicting mask ids fail at load, not at launch.
         fingerprint_mask::active_masks(mask)
             .with_context(|| format!("profile {}", path.display()))?;
     }
     Ok(spec)
+}
+
+/// Settings that only the enforced allowlist reads must not sit in a
+/// profile where they do nothing and look like protection.
+fn validate_upload_fields(spec: &ProfileSpec) -> Result<()> {
+    if spec.upload_limit_mb == Some(0) {
+        bail!("upload_limit_mb must be at least 1; use egress_mode=isolated to send nothing");
+    }
+    if spec.egress_mode != "proxy_allowlist"
+        && (spec.upload_warn_mb.is_some()
+            || spec.upload_limit_mb.is_some()
+            || spec.allow_unix_sockets)
+    {
+        bail!(
+            "upload_warn_mb, upload_limit_mb and allow_unix_sockets only apply to \
+             egress_mode=proxy_allowlist"
+        );
+    }
+    Ok(())
 }
 
 fn zandbox_version_ok(min: &str) -> bool {
@@ -1306,6 +1350,13 @@ fn build_zandbox_profile(
     match spec.seccomp.as_str() {
         "off" | "none" => {}
         "application" => {
+            p = p
+                .seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
+        }
+        // zandbox's default set has no socket calls at all. A program with
+        // an allowlist needs them to reach the proxy, so it gets the set
+        // with sockets, narrowed again by egress_ns.rs.
+        "default" | "" if spec.egress_mode == "proxy_allowlist" => {
             p = p
                 .seccomp(Seccomp::new(SeccompProfile::Application).action(SeccompAction::Errno(1)));
         }
@@ -1479,6 +1530,43 @@ fn cmd_web_check(
     })
 }
 
+/// The allowlist half of a launch, or `None` for a profile without one.
+/// Shared by every command that launches a profile, so none can start an
+/// allowlist profile without enforcing the list.
+fn prepare_egress(
+    spec: &ProfileSpec,
+    no_net_ns: bool,
+    log: Option<PathBuf>,
+    allow_rw: &[PathBuf],
+) -> Result<Option<egress_run::EgressRun>> {
+    if spec.egress_mode != "proxy_allowlist" {
+        if log.is_some() {
+            bail!("--egress-log needs a profile with egress_mode=proxy_allowlist");
+        }
+        return Ok(None);
+    }
+    if no_net_ns {
+        bail!("--no-net-ns would bypass the profile egress allowlist; refusing");
+    }
+    let mut writable = spec.allow_write.clone();
+    writable.extend(allow_rw.iter().cloned());
+    let options = egress_run::EgressOptions {
+        target: spec.target.clone(),
+        upload_warn_mb: spec.upload_warn_mb,
+        upload_limit_mb: spec.upload_limit_mb,
+        allow_unix_sockets: spec.allow_unix_sockets,
+        log,
+        writable,
+    };
+    if options.allow_unix_sockets {
+        eprintln!(
+            "bhote: note: profile `{}` allows Unix sockets; a host service reached that way can send data past the allowlist",
+            spec.target
+        );
+    }
+    egress_run::EgressRun::new(egress::parse_allowlist(&spec.allow_egress)?, &options).map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_run(
     profile: PathBuf,
@@ -1489,24 +1577,12 @@ fn cmd_run(
     cgroup_parent: Option<PathBuf>,
     timeout_ms: Option<u64>,
     no_net_ns: bool,
+    egress_log: Option<PathBuf>,
     best_effort: bool,
     command: Vec<String>,
 ) -> Result<ExitCode> {
     let spec = load_profile_spec(&profile)?;
-    if spec.egress_mode == "proxy_allowlist" {
-        // Fail closed: the CONNECT proxy exists (`bhote egress-proxy`) but
-        // the veth wiring that lets an isolated net namespace reach it does
-        // not. Refuse rather than silently run isolated (app breaks
-        // mysteriously) or honour --no-net-ns (allowlist bypassed entirely).
-        bail!(
-            "profile `{}` requests egress_mode=proxy_allowlist (allow_egress={:?}),              which `bhote run` cannot enforce yet: refusing to launch.              Run isolated (empty allow_egress) or see docs/EGRESS.md.",
-            spec.target,
-            spec.allow_egress
-        );
-    }
-    if no_net_ns && !spec.allow_egress.is_empty() {
-        bail!("--no-net-ns would bypass the profile egress allowlist; refusing");
-    }
+    let egress = prepare_egress(&spec, no_net_ns, egress_log, &allow_rw)?;
     let exe = resolve_executable(&command[0])?;
 
     if let Some(expected) = verify_sha256 {
@@ -1531,7 +1607,7 @@ fn cmd_run(
         best_effort,
     )?;
 
-    let outcome = spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms)?;
+    let outcome = spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms, egress)?;
     Ok(ExitCode::from(outcome.code))
 }
 
@@ -1541,12 +1617,33 @@ struct SandboxOutcome {
     timed_out: bool,
 }
 
+fn report_timeout(exe: &Path, limit_ms: u64) -> Result<()> {
+    let finding = serde_json::json!({
+        "ok": false,
+        "kind": "timeout_killed",
+        "severity": "high",
+        "path": exe,
+        "evidence": format!("killed after {limit_ms}ms wall-clock leash"),
+    });
+    eprintln!("{}", serde_json::to_string(&finding)?);
+    Ok(())
+}
+
 fn spawn_sandbox(
     exe: &Path,
     zprofile: Profile,
     args: &[String],
     timeout_ms: Option<u64>,
+    egress: Option<egress_run::EgressRun>,
 ) -> Result<SandboxOutcome> {
+    if let Some(egress) = egress {
+        let limit = timeout_ms.map(Duration::from_millis);
+        let outcome = egress.run(exe, zprofile, args, limit)?;
+        if let (true, Some(limit_ms)) = (outcome.timed_out, timeout_ms) {
+            report_timeout(exe, limit_ms)?;
+        }
+        return Ok(outcome);
+    }
     let cmd = zandbox::Command::new(exe, zprofile).args(args);
     let status = if let Some(limit_ms) = timeout_ms {
         let mut child = cmd
@@ -1560,14 +1657,7 @@ fn spawn_sandbox(
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let finding = serde_json::json!({
-                    "ok": false,
-                    "kind": "timeout_killed",
-                    "severity": "high",
-                    "path": exe,
-                    "evidence": format!("killed after {limit_ms}ms wall-clock leash"),
-                });
-                eprintln!("{}", serde_json::to_string(&finding)?);
+                report_timeout(exe, limit_ms)?;
                 return Ok(SandboxOutcome {
                     code: 124,
                     signal: Some(9),
@@ -1600,10 +1690,12 @@ fn cmd_session_run(
     cgroup_parent: Option<PathBuf>,
     timeout_ms: Option<u64>,
     no_net_ns: bool,
+    egress_log: Option<PathBuf>,
     best_effort: bool,
     command: Vec<String>,
 ) -> Result<ExitCode> {
     let spec = load_profile_spec(&profile)?;
+    let egress = prepare_egress(&spec, no_net_ns, egress_log, &allow_rw)?;
     let exe = resolve_executable(&command[0])?;
     let exe_sha256 = sha256_file(&exe)?;
     if let Some(expected) = verify_sha256
@@ -1641,7 +1733,7 @@ fn cmd_session_run(
             return Err(e);
         }
     };
-    match spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms) {
+    match spawn_sandbox(&exe, zprofile, &command[1..], timeout_ms, egress) {
         Ok(outcome) => {
             recorder.finish(&session::Outcome::exited(
                 outcome.code as i32,
@@ -1670,6 +1762,7 @@ fn cmd_session(cmd: SessionCmd) -> Result<ExitCode> {
             cgroup_parent,
             timeout_ms,
             no_net_ns,
+            egress_log,
             best_effort,
             command,
         } => cmd_session_run(
@@ -1682,6 +1775,7 @@ fn cmd_session(cmd: SessionCmd) -> Result<ExitCode> {
             cgroup_parent,
             timeout_ms,
             no_net_ns,
+            egress_log,
             best_effort,
             command,
         ),
@@ -2643,6 +2737,7 @@ fn main() -> ExitCode {
             cgroup_parent,
             timeout_ms,
             no_net_ns,
+            egress_log,
             best_effort,
             command,
         } => cmd_run(
@@ -2654,6 +2749,7 @@ fn main() -> ExitCode {
             cgroup_parent,
             timeout_ms,
             no_net_ns,
+            egress_log,
             best_effort,
             command,
         ),

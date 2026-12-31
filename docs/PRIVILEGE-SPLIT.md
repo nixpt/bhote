@@ -26,9 +26,9 @@ add `CapabilityBoundingSet=` (empty), `PrivateDevices`,
 `RestrictAddressFamilies=AF_UNIX` (egress proxy also AF_INET/AF_INET6,
 it dials out), `UMask=0077`. The egress proxy holds no
 `CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE`: it binds 127.0.0.1:18080 and
-connects out, neither of which needs a capability. If veth/nftables
-wiring is ever added, it belongs in a separate root unit, not in the
-proxy. No unit uses `StateDirectory=`/`LogsDirectory=`: tmpfiles owns
+connects out, neither of which needs a capability. Enforcing the
+allowlist on one program is `bhote run`'s job and needs no unit and no
+privilege either. No unit uses `StateDirectory=`/`LogsDirectory=`: tmpfiles owns
 the directory layout below, and per-service directory creation would
 chown `/var/lib/bhote` to whichever user ran first and fight it.
 

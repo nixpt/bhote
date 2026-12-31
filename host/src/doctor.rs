@@ -170,16 +170,15 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     }
 
     // Wave 3 mask availability: Landlock allowlist exclusion is the
-    // enforcement mechanism; normalize bind-mounts / UTS hostname and
-    // netns MAC/gateway hiding are not available yet and are reported
-    // as such rather than implied.
+    // enforcement mechanism; normalize bind-mounts / UTS hostname are
+    // not available yet and are reported as such rather than implied.
     match facts.landlock {
         Ok(abi) if abi >= 1 => checks.push(check(
             "fingerprint_mask",
             Status::Pass,
             "fingerprint-mask enforceable via Landlock read allowlist",
             Some(
-                "normalize bind-mounts + UTS hostname pending a zandbox bind API (originals denied meanwhile); netns MAC/gateway hiding pending egress veth/nft wiring"
+                "normalize bind-mounts + UTS hostname pending a zandbox bind API (originals denied meanwhile); adapter MACs stay readable in /sys/class/net without the net-interfaces mask"
                     .to_string(),
             ),
         )),

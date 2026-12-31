@@ -1,19 +1,20 @@
 //! Egress allowlist: entry parsing/validation and a host-side HTTP CONNECT
 //! proxy that only tunnels to allowlisted `host[:port]` destinations.
 //!
-//! Status: the proxy is real and tested standalone (`bhote egress-proxy`).
-//! Wiring it into `bhote run` needs a veth pair (or equivalent) so the
-//! child's isolated net namespace can reach the proxy without gaining a
-//! general route out; until that lands, `bhote run` refuses
-//! `proxy_allowlist` profiles outright (fail closed) instead of silently
-//! running them isolated or, worse, with `--no-net-ns`, fully networked.
+//! Two ways to use it. `bhote egress-proxy` serves it standalone, for
+//! programs that choose to go through it. `bhote run` with a
+//! `proxy_allowlist` profile makes it the program's only way out (see
+//! `egress_run.rs`), so ignoring the proxy settings means no network.
 
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use crate::egress_meter::{Meter, display_host};
 use crate::web_fingerprint;
 
 /// Optional CNAME-cloaking guard for the CONNECT proxy (Wave 7).
@@ -156,17 +157,6 @@ pub fn validate_profile_egress(
     }
 }
 
-fn log_event(allowed: bool, host: &str, port: u16, detail: &str) {
-    let event = serde_json::json!({
-        "kind": "egress_connect",
-        "allowed": allowed,
-        "host": host,
-        "port": port,
-        "detail": detail,
-    });
-    eprintln!("{event}");
-}
-
 /// True only for globally routable unicast addresses. An allowlisted
 /// hostname (especially a wildcard subdomain someone else controls) must
 /// never resolve into loopback/RFC1918/link-local/etc. and tunnel the
@@ -207,6 +197,18 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
 /// Total CONNECT request-head budget (request line + headers).
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
+/// How long a client may take to send its CONNECT request. It ends with
+/// the request: an open tunnel may stay silent for as long as it likes.
+const REQUEST_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
+
+/// Tunnels served at once. The client decides how many it opens and
+/// each one costs bhote a thread or two.
+const MAX_TUNNELS: usize = 256;
+
 /// Read one header line, enforcing `budget` *while* reading: at most
 /// `budget + 1` bytes are ever allocated for the line, so a single
 /// newline-free flood cannot grow memory before the bound is checked.
@@ -227,26 +229,56 @@ fn read_header_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Vec
 /// point; production serving goes through `handle_connect_with_options`.
 #[cfg(test)]
 pub fn handle_connect(client: TcpStream, allow: &[AllowEntry]) -> Result<()> {
-    handle_connect_with_options(client, allow, &CloakingOptions::default())
+    let dialer = Dialer::system();
+    handle_connect_with_options(
+        client,
+        allow,
+        &CloakingOptions::default(),
+        &Meter::stderr(),
+        &dialer,
+    )
+}
+
+type Resolve = dyn Fn(&str, u16) -> Result<Vec<SocketAddr>> + Send + Sync;
+
+/// How an allowed name becomes an address.
+#[derive(Clone)]
+pub struct Dialer {
+    resolve: Arc<Resolve>,
+    /// Only tests can set this: their upstream is on loopback.
+    allow_non_global: bool,
+}
+
+impl Dialer {
+    pub fn system() -> Self {
+        Self {
+            resolve: Arc::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
+            allow_non_global: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fixed(addr: SocketAddr) -> Self {
+        Self {
+            resolve: Arc::new(move |_, _| Ok(vec![addr])),
+            allow_non_global: true,
+        }
+    }
 }
 
 pub fn handle_connect_with_options(
     client: TcpStream,
     allow: &[AllowEntry],
     cloaking: &CloakingOptions,
+    meter: &Meter,
+    dialer: &Dialer,
 ) -> Result<()> {
-    let cloaking = cloaking.clone();
     handle_connect_resolving(
         client,
         allow,
-        |host, port| {
-            Ok((host, port)
-                .to_socket_addrs()
-                .with_context(|| format!("resolve {host}:{port}"))?
-                .collect())
-        },
-        false,
-        &cloaking,
+        |host, port| (dialer.resolve)(host, port),
+        dialer.allow_non_global,
+        cloaking,
         |host, opts| {
             let resolver = opts
                 .resolver
@@ -254,6 +286,7 @@ pub fn handle_connect_with_options(
                 .context("no DNS resolver configured or in /etc/resolv.conf")?;
             web_fingerprint::query_cname_chain(host, resolver)
         },
+        meter,
     )
 }
 
@@ -267,9 +300,10 @@ fn handle_connect_resolving(
     allow_non_global: bool,
     cloaking: &CloakingOptions,
     cname_chain: impl FnOnce(&str, &CloakingOptions) -> Result<Vec<String>>,
+    meter: &Meter,
 ) -> Result<()> {
-    client.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(client.try_clone()?);
+    client.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, client.try_clone()?);
     let mut budget = MAX_HEADER_BYTES;
     let request_line = match read_header_line(&mut reader, &mut budget) {
         Ok(line) => String::from_utf8_lossy(&line).into_owned(),
@@ -295,8 +329,16 @@ fn handle_connect_resolving(
     let method = parts.next().unwrap_or_default();
     let authority = parts.next().unwrap_or_default();
     if method != "CONNECT" {
+        // Plain `http://` through a proxy names its target in the request
+        // line. Keep the host for the record, never the path or query.
+        let (host, port) = plain_http_target(authority);
+        meter.refused(
+            &host,
+            port,
+            "plain HTTP: only CONNECT tunnels are supported",
+        );
         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n");
-        bail!("only CONNECT is supported, got `{method}`");
+        return Ok(());
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (
@@ -306,7 +348,12 @@ fn handle_connect_resolving(
         None => (authority.to_string(), 443),
     };
     if port == 0 || !is_allowed(allow, &host, port) {
-        log_event(false, &host, port, "not in allowlist");
+        meter.refused(&host, port, "not in allowlist");
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        return Ok(());
+    }
+    if meter.limit_hit() {
+        meter.refused(&host, port, "upload limit reached");
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return Ok(());
     }
@@ -320,48 +367,48 @@ fn handle_connect_resolving(
             Ok(chain) => {
                 let assessment = web_fingerprint::assess_cloaking(&host, &chain);
                 if assessment.cloaked {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "kind": "cloaking_suspected",
-                            "host": assessment.host,
-                            "port": port,
-                            "cname_chain": assessment.chain,
-                            "host_registrable": assessment.host_registrable,
-                            "final_registrable": assessment.final_registrable,
-                            "denied": cloaking.deny_cloaked,
-                        })
-                    );
+                    meter.emit(&serde_json::json!({
+                        "kind": "cloaking_suspected",
+                        "host": display_host(&assessment.host),
+                        "port": port,
+                        "cname_chain": assessment.chain,
+                        "host_registrable": assessment.host_registrable,
+                        "final_registrable": assessment.final_registrable,
+                        "denied": cloaking.deny_cloaked,
+                    }));
                     if cloaking.deny_cloaked {
-                        log_event(false, &host, port, "cloaked CNAME to third party");
+                        meter.refused(&host, port, "cloaked CNAME to third party");
                         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
                         return Ok(());
                     }
                 }
             }
             Err(err) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "kind": "cloaking_check_failed",
-                        "host": host,
-                        "port": port,
-                        "detail": format!("{err:#}"),
-                    })
-                );
+                meter.emit(&serde_json::json!({
+                    "kind": "cloaking_check_failed",
+                    "host": display_host(&host),
+                    "port": port,
+                    "detail": format!("{err:#}"),
+                }));
             }
         }
     }
     // Vet every resolved address: a name that resolves (even partly) to
     // non-global space is only ever dialed at a global address, and a
     // name with no global address is refused outright.
-    let resolved = resolve(&host, port)?;
+    let resolved = match resolve(&host, port) {
+        Ok(addrs) => addrs,
+        Err(err) => {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return Err(err).with_context(|| format!("resolve {}:{port}", display_host(&host)));
+        }
+    };
     let candidates: Vec<SocketAddr> = resolved
         .into_iter()
         .filter(|addr| allow_non_global || is_global_ip(addr.ip()))
         .collect();
     if candidates.is_empty() {
-        log_event(false, &host, port, "resolved to non-global address only");
+        meter.refused(&host, port, "resolved to non-global address only");
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return Ok(());
     }
@@ -379,26 +426,93 @@ fn handle_connect_resolving(
     let upstream = match upstream {
         Some(stream) => stream,
         None => {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
             return Err(last_err.expect("candidates non-empty"))
-                .with_context(|| format!("connect {host}:{port}"));
+                .with_context(|| format!("connect {}:{port}", display_host(&host)));
         }
     };
-    log_event(true, &host, port, "tunnel established");
+    meter.connected(&host, port);
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     client.flush()?;
+    // The timeout was for the request. Left on, it would close the upload
+    // half of any tunnel whose client waits quietly for a slow answer.
+    client.set_read_timeout(None)?;
 
-    // Tunnel both ways; first direction to EOF half-closes the other.
-    let mut client_read = reader.into_inner();
-    let mut upstream_write = upstream.try_clone()?;
-    let up = thread::spawn(move || {
-        let _ = std::io::copy(&mut client_read, &mut upstream_write);
-        let _ = upstream_write.shutdown(Shutdown::Write);
-    });
-    let mut upstream_read = upstream;
-    let _ = std::io::copy(&mut upstream_read, &mut client);
-    let _ = client.shutdown(Shutdown::Write);
-    let _ = up.join();
+    let (sent, received) = tunnel(reader, client, upstream, meter, &host, port)?;
+    meter.closed(&host, port, sent, received);
     Ok(())
+}
+
+/// `http://host[:port]/...` to (host, port); anything else is unnamed.
+fn plain_http_target(target: &str) -> (String, u16) {
+    let Some(rest) = target.strip_prefix("http://") else {
+        return (String::new(), 0);
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    match authority.rsplit_once(':') {
+        Some((host, port)) => (host.to_string(), port.parse().unwrap_or(0)),
+        None => (authority.to_string(), 80),
+    }
+}
+
+/// Copy both ways and count. The first direction to end half-closes the
+/// other; an upload over the limit closes both. Returns bytes sent and
+/// received.
+fn tunnel(
+    // Still buffered: a client may send data right behind its request.
+    mut from_client: BufReader<TcpStream>,
+    mut to_client: TcpStream,
+    mut from_upstream: TcpStream,
+    meter: &Meter,
+    host: &str,
+    port: u16,
+) -> Result<(u64, u64)> {
+    let mut to_upstream = from_upstream.try_clone()?;
+    let client_ctl = to_client.try_clone()?;
+    Ok(thread::scope(|scope| {
+        let up = scope.spawn(move || {
+            let mut sent = 0;
+            loop {
+                let chunk = match from_client.fill_buf() {
+                    Ok([]) => break,
+                    Ok(chunk) => chunk,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let n = chunk.len();
+                if !meter.may_send(host, port, n as u64) {
+                    let _ = to_upstream.shutdown(Shutdown::Both);
+                    let _ = client_ctl.shutdown(Shutdown::Both);
+                    return sent;
+                }
+                if to_upstream.write_all(chunk).is_err() {
+                    break;
+                }
+                sent += n as u64;
+                from_client.consume(n);
+            }
+            let _ = to_upstream.shutdown(Shutdown::Write);
+            sent
+        });
+        let mut received = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match from_upstream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if to_client.write_all(&buf[..n]).is_err() {
+                break;
+            }
+            received += n as u64;
+            meter.received(host, port, n as u64);
+        }
+        let _ = to_client.shutdown(Shutdown::Write);
+        (up.join().unwrap_or(0), received)
+    }))
 }
 
 /// Serve CONNECT requests on `listen` until killed (or `max_connections`
@@ -423,16 +537,10 @@ pub fn serve_proxy_with_options(
             "allow": allow.iter().map(|e| format!("{}{}:{}", if e.wildcard { "*." } else { "" }, e.host, e.port)).collect::<Vec<_>>(),
         })
     );
+    let server = Server::new(allow, cloaking, Arc::new(Meter::stderr()), Dialer::system());
     let mut handled: u64 = 0;
     for stream in listener.incoming() {
-        let stream = stream.context("accept")?;
-        let allow = allow.clone();
-        let cloaking = cloaking.clone();
-        thread::spawn(move || {
-            if let Err(err) = handle_connect_with_options(stream, &allow, &cloaking) {
-                eprintln!("bhote egress-proxy: {err:#}");
-            }
-        });
+        server.handle(stream.context("accept")?);
         handled += 1;
         if let Some(max) = max_connections
             && handled >= max
@@ -444,6 +552,61 @@ pub fn serve_proxy_with_options(
         }
     }
     Ok(())
+}
+
+/// The proxy's per-connection work, separate from who accepts.
+#[derive(Clone)]
+pub struct Server {
+    allow: Arc<Vec<AllowEntry>>,
+    cloaking: Arc<CloakingOptions>,
+    meter: Arc<Meter>,
+    dialer: Dialer,
+    active: Arc<AtomicUsize>,
+}
+
+impl Server {
+    pub fn new(
+        allow: Vec<AllowEntry>,
+        cloaking: CloakingOptions,
+        meter: Arc<Meter>,
+        dialer: Dialer,
+    ) -> Self {
+        Self {
+            allow: Arc::new(allow),
+            cloaking: Arc::new(cloaking),
+            meter,
+            dialer,
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Connections being served right now.
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Serve one connection on its own thread.
+    pub fn handle(&self, mut stream: TcpStream) {
+        if self.active.fetch_add(1, Ordering::AcqRel) >= MAX_TUNNELS {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+            return;
+        }
+        let this = self.clone();
+        thread::spawn(move || {
+            let result = handle_connect_with_options(
+                stream,
+                &this.allow,
+                &this.cloaking,
+                &this.meter,
+                &this.dialer,
+            );
+            if let Err(err) = result {
+                eprintln!("bhote egress-proxy: {err:#}");
+            }
+            this.active.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +730,7 @@ mod tests {
                 true,
                 &CloakingOptions::default(),
                 |_, _| Ok(Vec::new()),
+                &Meter::stderr(),
             );
         });
         let mut client = TcpStream::connect(addr).unwrap();
@@ -653,6 +817,7 @@ mod tests {
                 false,
                 &CloakingOptions::default(),
                 |_, _| Ok(Vec::new()),
+                &Meter::stderr(),
             )
             .unwrap();
         });
@@ -696,6 +861,7 @@ mod tests {
                     true,
                     &cloaking,
                     |_, _| chain,
+                    &Meter::stderr(),
                 );
             });
             let mut client = TcpStream::connect(addr).unwrap();
@@ -780,5 +946,84 @@ mod tests {
         let _ = client.read_to_string(&mut resp);
         assert!(resp.contains("431"), "resp: {resp:?}");
         server.join().unwrap();
+    }
+
+    /// One tunnel to an upstream that answers `ok` once it has read
+    /// `expect` bytes. Returns the client side, already sent `first`.
+    fn one_tunnel(expect: usize, first: &str) -> TcpStream {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut buf = vec![0u8; expect];
+            if s.read_exact(&mut buf).is_ok() {
+                let _ = s.write_all(b"ok");
+            }
+        });
+        let allow = parse_allowlist(&["allowed.example.com".to_string()]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_connect_with_options(
+                stream,
+                &allow,
+                &CloakingOptions::default(),
+                &Meter::stderr(),
+                &Dialer::fixed(up_addr),
+            );
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(first.as_bytes()).unwrap();
+        client
+    }
+
+    fn read_head(client: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    #[test]
+    fn data_sent_right_behind_the_request_is_not_lost() {
+        let mut client = one_tunnel(4, "CONNECT allowed.example.com:443 HTTP/1.1\r\n\r\nping");
+        assert!(read_head(&mut client).contains("200"));
+        let mut answer = [0u8; 2];
+        client.read_exact(&mut answer).expect("upstream saw `ping`");
+        assert_eq!(&answer, b"ok");
+    }
+
+    #[test]
+    fn a_quiet_tunnel_outlives_the_request_timeout() {
+        let mut client = one_tunnel(8, "CONNECT allowed.example.com:443 HTTP/1.1\r\n\r\n");
+        assert!(read_head(&mut client).contains("200"));
+        client.write_all(b"ping").unwrap();
+        thread::sleep(REQUEST_TIMEOUT * 2);
+        client.write_all(b"ping").unwrap();
+        let mut answer = [0u8; 2];
+        client
+            .read_exact(&mut answer)
+            .expect("upload half still open");
+        assert_eq!(&answer, b"ok");
+    }
+
+    #[test]
+    fn plain_http_is_recorded_by_host_only() {
+        assert_eq!(
+            plain_http_target("http://a.example.com/collect?d=private"),
+            ("a.example.com".to_string(), 80)
+        );
+        assert_eq!(
+            plain_http_target("http://user:pw@a.example.com:8080?x"),
+            ("a.example.com".to_string(), 8080)
+        );
+        assert_eq!(plain_http_target("/relative"), (String::new(), 0));
     }
 }
