@@ -16,7 +16,10 @@ Before: 12 of the 60 fingerprint sources by default. Now: 30.
 Only what exists on the machine can be watched. `watch_started` lists
 the sources covered (`sources`), those with no file on this machine
 (`sources_absent_here`) and those no file watch can see
-(`sources_not_visible`, with the reason).
+(`sources_not_visible`, with the reason). The default set stops at
+2,048 files. On a machine with more, routine sources are left out
+first, every file left out is listed under `unwatched`, and
+`watch_degraded` gives their number as `over_limit`.
 
 ### What it cannot see, and why
 

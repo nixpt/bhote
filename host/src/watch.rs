@@ -572,12 +572,21 @@ struct Watcher<'a> {
     out: &'a mut dyn FnMut(Value),
 }
 
-/// Which targets to watch, and which wanted paths do not exist.
+/// What a run should watch, and what it already knows it will not.
+#[derive(Debug, Default)]
+struct Wanted {
+    targets: Vec<Target>,
+    /// Exists, but past `MAX_DEFAULT_TARGETS`.
+    over_limit: Vec<PathBuf>,
+    /// Fixed paths that do not exist here.
+    missing: Vec<PathBuf>,
+}
+
 /// `root` is `/` except in tests.
-fn wanted_targets(opts: &Opts, root: &Path) -> Result<(Vec<Target>, Vec<PathBuf>)> {
+fn wanted_targets(opts: &Opts, root: &Path) -> Result<Wanted> {
     if opts.paths.is_empty() {
         if opts.set == Set::OtherApps {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Wanted::default());
         }
         let (mut targets, missing) = watch_sources::default_targets(root);
         if opts.permission {
@@ -585,8 +594,15 @@ fn wanted_targets(opts: &Opts, root: &Path) -> Result<(Vec<Target>, Vec<PathBuf>
             // measure the wrong thing, on the whole machine.
             targets.retain(|t| !watch_sources::is_routine(t.source) && t.via == Via::File);
         }
-        targets.truncate(MAX_DEFAULT_TARGETS);
-        return Ok((targets, missing));
+        let over_limit = targets
+            .drain(MAX_DEFAULT_TARGETS.min(targets.len())..)
+            .map(|t| t.path)
+            .collect();
+        return Ok(Wanted {
+            targets,
+            over_limit,
+            missing,
+        });
     }
     let mut seen = BTreeSet::new();
     let wanted: Vec<&PathBuf> = opts.paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -609,7 +625,11 @@ fn wanted_targets(opts: &Opts, root: &Path) -> Result<(Vec<Target>, Vec<PathBuf>
             },
         })
         .collect();
-    Ok((targets, missing.into_iter().cloned().collect()))
+    Ok(Wanted {
+        targets,
+        over_limit: Vec::new(),
+        missing: missing.into_iter().cloned().collect(),
+    })
 }
 
 impl<'a> Watcher<'a> {
@@ -841,7 +861,7 @@ impl<'a> Watcher<'a> {
             }
         }
         if self.opts.paths.is_empty()
-            && let Ok((targets, _)) = wanted_targets(self.opts, Path::new("/"))
+            && let Ok(Wanted { targets, .. }) = wanted_targets(self.opts, Path::new("/"))
         {
             let known: HashSet<PathBuf> = self
                 .watched
@@ -1194,7 +1214,7 @@ impl<'a> Watcher<'a> {
         }
     }
 
-    fn announce(&mut self, missing: &[PathBuf], apps_unavailable: Option<&str>) {
+    fn announce(&mut self, missing: &[PathBuf], over_limit: usize, apps_unavailable: Option<&str>) {
         let present: BTreeSet<&str> = self.watched.iter().map(|w| w.target.source).collect();
         let default_sources = self.opts.paths.is_empty() && self.opts.set != Set::OtherApps;
         let absent: Vec<&str> = watch_sources::FILES
@@ -1238,7 +1258,7 @@ impl<'a> Watcher<'a> {
                  listed as unwatched."
             } else {
                 "part of the default set is not covered; see unwatched, \
-                 app_files_capped and app_files_unavailable"
+                 over_limit, app_files_capped and app_files_unavailable"
             };
             (self.out)(json!({
                 "schema": SCHEMA,
@@ -1247,6 +1267,8 @@ impl<'a> Watcher<'a> {
                 "mode": self.mode.as_str(),
                 "evidence": evidence,
                 "unwatched": self.unwatched,
+                // How many of those were left out by the limit on files.
+                "over_limit": over_limit,
                 "app_files_capped": self.app_dirs_capped,
                 "app_files_unavailable": apps_unavailable,
                 "ts_unix": now_unix(),
@@ -1427,18 +1449,20 @@ fn run_to(opts: &Opts, out: &mut dyn FnMut(Value)) -> Result<Summary> {
         bail!("--allow-pid must be a positive pid (0 marks unattributed events, not a reader)");
     }
     require_root(unsafe { libc::geteuid() })?;
-    let (targets, missing) = wanted_targets(opts, Path::new("/"))?;
-    run_targets(opts, targets, missing, out)
+    let wanted = wanted_targets(opts, Path::new("/"))?;
+    run_targets(opts, wanted, out)
 }
 
-fn run_targets(
-    opts: &Opts,
-    targets: Vec<Target>,
-    missing: Vec<PathBuf>,
-    out: &mut dyn FnMut(Value),
-) -> Result<Summary> {
+fn run_targets(opts: &Opts, wanted: Wanted, out: &mut dyn FnMut(Value)) -> Result<Summary> {
+    let Wanted {
+        targets,
+        over_limit,
+        missing,
+    } = wanted;
     let wants_apps = opts.paths.is_empty() && opts.set != Set::Fingerprint;
     let mut watcher = Watcher::open(opts, targets, out)?;
+    let over_limit_count = over_limit.len();
+    watcher.unwatched.extend(over_limit);
     let mut apps_unavailable = None;
     if wants_apps {
         if watcher.mode == Mode::Fid {
@@ -1476,7 +1500,7 @@ fn run_targets(
                 .unwrap_or_default()
         );
     }
-    watcher.announce(&missing, apps_unavailable);
+    watcher.announce(&missing, over_limit_count, apps_unavailable);
     watcher.watch_until_done()?;
     Ok(watcher.finish())
 }
@@ -1585,9 +1609,47 @@ mod tests {
         for i in 0..MAX_DEFAULT_TARGETS + 50 {
             s.file(&format!("sys/bus/pci/devices/{i}/config"), "");
         }
-        let (targets, _) = wanted_targets(&Opts::default(), &s.0).unwrap();
-        assert_eq!(targets.len(), MAX_DEFAULT_TARGETS);
-        assert_eq!(targets[0].source, "machine_id");
+        let wanted = wanted_targets(&Opts::default(), &s.0).unwrap();
+        assert_eq!(wanted.targets.len(), MAX_DEFAULT_TARGETS);
+        assert_eq!(wanted.targets[0].source, "machine_id");
+        // 1 + 2048 + 50 files exist; what does not fit is not forgotten.
+        assert_eq!(wanted.over_limit.len(), 51);
+        assert!(wanted.over_limit.iter().all(|p| p.ends_with("config")));
+    }
+
+    /// Files past the limit are named in the output, never dropped in
+    /// silence. Runs without root too, in the fallback mode.
+    #[test]
+    fn files_past_the_limit_are_listed_as_unwatched() {
+        let s = Scratch::new("overlimit");
+        let watched = s.file("machine-id", "made up\n");
+        if let Err(e) = fanotify_init(fan::FAN_CLASS_NOTIF | fan::FAN_REPORT_FID) {
+            eprintln!("skipping: no fanotify here: {e:#}");
+            return;
+        }
+        let left_out = s.file("left-out", "\n");
+        let wanted = Wanted {
+            targets: vec![Target {
+                source: "machine_id",
+                path: watched,
+                via: Via::File,
+            }],
+            over_limit: vec![left_out.clone()],
+            missing: Vec::new(),
+        };
+        let opts = Opts {
+            set: Set::Fingerprint,
+            duration_ms: 50,
+            ..Opts::default()
+        };
+        let mut lines = Vec::new();
+        run_targets(&opts, wanted, &mut |line| lines.push(line)).unwrap();
+        let degraded = of_kind(&lines, "watch_degraded")[0];
+        assert_eq!(degraded["severity"], "warning");
+        assert_eq!(degraded["over_limit"], 1);
+        for line in [degraded, of_kind(&lines, "watch_started")[0]] {
+            assert_eq!(line["unwatched"], json!([left_out]), "{line}");
+        }
     }
 
     #[test]
@@ -1687,7 +1749,13 @@ mod tests {
             seen.push(line);
         };
         let summary = match targets {
-            Some(targets) => run_targets(&opts, targets, Vec::new(), &mut out),
+            Some(targets) => {
+                let wanted = Wanted {
+                    targets,
+                    ..Wanted::default()
+                };
+                run_targets(&opts, wanted, &mut out)
+            }
             None => run_to(&opts, &mut out),
         }
         .unwrap();
