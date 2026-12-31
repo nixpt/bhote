@@ -39,8 +39,12 @@ Closed schema — common SDF members plus exactly:
 | `consent` | must be `true` |
 | `consent_text` | the exact user-visible consent text, generated canonically from the document's own fields (below) |
 | `checks` | exactly the five category members below, each from its enum |
-| `nonce` | optional verifier challenge token, 16–128 chars of `[A-Za-z0-9_-]` |
-| `exception_ref` | optional behavior-registry entry id or signed-exception id (below) |
+| `nonce` | optional verifier challenge token, 16–128 chars of `[A-Za-z0-9_-]`; shown in the consent text |
+| `exception_ref` | optional behavior-registry entry id (`bhote-` + 16 lowercase hex) or signed-exception id (`EX-` + 1–6 digits), nothing else; shown in the consent text |
+
+SDF/1 lets every type carry an optional `nbf`. This type refuses it:
+any past integer would pass, so it could hold a number the user was
+never shown.
 
 `checks` is category-only. Every value must come from a small enum,
 on both the issuing and verifying side, so an identifier cannot ride
@@ -57,7 +61,10 @@ along in a category's clothing:
 There is deliberately **no** machine-id, serial, MAC, GPU/display
 identifier, canvas/WebGL/audio/font hash, exact OS or browser
 version, screen geometry, timezone, language, hostname, or username
-field — and no free-text field where one could hide. An extra member
+field — and no free-text field where one could hide. The two members
+that hold a value from outside bhote, `nonce` and `exception_ref`, are
+length- and character-limited and printed in full in the consent text
+(see the limits below for what that does not prevent). An extra member
 at the top level is refused by the closed SDF schema; an extra member
 inside `checks` is refused by bhote's shape validation after the
 signature check. `unknown` is a first-class value: the issuer states
@@ -66,20 +73,61 @@ and honest (build-target platform; container/VM only when a marker is
 plainly present; everything else `unknown` unless the user declares
 it with a flag). Nothing is probed covertly to fill these in.
 
+## One key per service
+
+A signature needs a public key, and a public key is an identifier. If
+one key signed for every service, two services could compare documents
+and match the person, whatever the categories say. So the key file is a
+**master key that never signs**. For each audience bhote derives a
+separate Ed25519 key:
+
+```text
+seed = HKDF-SHA256(salt = "bhote.device-check/audience-key/v1",
+                   ikm  = 32-byte master key,
+                   info = audience)
+```
+
+- **Across services:** documents for `shop-one` and `bank-two` carry
+  unrelated DIDs. Nobody without the master key can tell that they come
+  from one key file, not even someone holding its public key.
+- **Within one service:** the DID is the same every time. That is what
+  lets a service pin it, and it means **that service can recognize you
+  on every visit**. The consent text says so and shows the DID.
+
+`bhote attest did --key-file K --audience A` prints the DID for one
+service, which is what that service pins as `--anchor`. What this costs:
+
+- An issuer known to several services gives each its own DID. There is
+  no single DID to publish, and the key file's own public key
+  (`attest.pub`) is not an anchor.
+- The audience string is part of the key. If a service renames itself,
+  its users' DIDs change and it has to pin them again.
+- Replacing the key file changes the DID at every service at once.
+
+The salt and the exact audience bytes are frozen by a test, because
+changing either would silently change every pinned DID.
+
 ## Consent is in the signed bytes
 
-The consent text is generated deterministically from purpose,
-audience, checks, and expiry, e.g.:
+The consent text is generated deterministically from every member that
+can vary: the signer's DID, purpose, audience, checks, issue and expiry
+times, and `nonce` and `exception_ref` when present. For example:
 
 > I consent to share a signed device check with example-service for
-> fraud-prevention. It contains only these categories:
-> platform=linux, form_factor=laptop, virtualization=unknown,
-> automation=unknown, input_capability=keyboard-pointer. It contains
-> no stable device identifier. It expires at unix time 1791288600.
+> fraud-prevention. The only device details it states are these
+> categories: platform=linux, form_factor=laptop,
+> virtualization=unknown, automation=unknown,
+> input_capability=keyboard-pointer. It is signed as did:key:z6Mk...,
+> an ID made for example-service only: example-service can recognize me
+> by it each time I use it there, and other services get a different
+> ID. It repeats the challenge the service gave me: challenge-token-0123456789.
+> It names the registry or exception entry bhote-0123456789abcdef. It is
+> issued at unix time 1791288000 and expires at unix time 1791288600.
 
 `bhote attest issue` prints this text (and the issuer DID) to stderr
 before signing and **refuses to sign without an explicit `--consent`
-flag** (exit 2, nothing written). The signed document embeds the
+flag** (exit 2, nothing written). A draft with a refused value fails
+before the text is shown. The signed document embeds the
 exact text; the verifier recomputes it from the verified fields and
 refuses a document whose embedded text describes a different
 disclosure than the fields carry. Consent therefore cannot be
@@ -91,10 +139,14 @@ detached from, or quietly narrowed relative to, what was signed.
 # Build with the optional feature (xip-core from crates.io).
 cargo build --release --manifest-path host/Cargo.toml --features attest
 
-# Issuer key: the same Ed25519 key file format as `bhote keygen`.
-# Its did:key is the issuer identity verifiers pin.
+# Master key: the same Ed25519 key file format as `bhote keygen`.
+# It never signs directly, and attest.pub is not an anchor.
 ./host/target/release/bhote keygen \
   --private-key ./attest.key --public-key ./attest.pub
+
+# The issuer DID for one service, for that service to pin.
+./host/target/release/bhote attest did \
+  --key-file ./attest.key --audience example-service
 
 # Issue. Without --consent this prints the consent text and refuses.
 ./host/target/release/bhote attest issue \
@@ -139,10 +191,13 @@ first-class link into bhote's existing machinery instead of being an
 exception nobody can audit:
 
 - `exception_ref` names the behavior-registry entry
-  ([REGISTRY.md](REGISTRY.md), `bhote-<hash>` ids) or signed
+  ([REGISTRY.md](REGISTRY.md), `bhote-<16 hex>` ids) or signed
   exception-manifest entry (`bhote exceptions`, e.g. `EX-001`) under
   which the attestation is issued. A verifier can require a specific
-  reference with `--exception-ref`.
+  reference with `--exception-ref`. `bhote exceptions` itself accepts
+  any non-empty id, but only `EX-` plus 1–6 digits can be cited here,
+  so an exception that an attestation refers to needs an id of that
+  form.
 - The verify report's `doc_id` is the handle to cite from the other
   direction: a signed exception that suppresses a
   `fingerprint_web_device_check` finding for a reviewed integration
@@ -172,6 +227,23 @@ and expiring.
 - **No hardware root of trust.** There is no TPM/secure-enclave
   attestation here. Where a platform offers one, it can anchor the
   issuer key in a future version; v1 deliberately does not pretend.
+- **A per-service ID is still an ID.** Separate keys stop services from
+  matching people by signer. They do not make a person anonymous to one
+  service, and services can still match people by other means: an email
+  address, an IP address, or two documents issued at the same moment.
+- **Check the audience name.** Services that agree to ask for the same
+  audience string get the same DID. The consent text shows the name:
+  refuse one that is not the service you are using.
+- **A verifier cannot see how a key was made.** A different issuer
+  program could sign for every service with one key and still print
+  this text. The separation protects people who issue with bhote; it is
+  not something a service can prove about a document.
+- **`nonce` and `exception_ref` can still act as tags.** A service picks
+  the nonce, so it can be unique to a visit or a person, and 16 hex
+  digits are enough to be unique too. bhote checks the form, not whether
+  a registry entry exists. Neither is filled in from the device and both
+  are shown before signing, so do not agree to a reference you cannot
+  look up.
 - **Categories still carry some entropy.** Five coarse categories
   distinguish far less than a fingerprint sweep, but combined with
   network and account signals they are not zero-information. That is

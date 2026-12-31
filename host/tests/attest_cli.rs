@@ -59,7 +59,10 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("consent text:"), "{stderr}");
-    assert!(stderr.contains("no stable device identifier"), "{stderr}");
+    assert!(
+        stderr.contains("an ID made for example-service only"),
+        "{stderr}"
+    );
     assert!(stderr.contains("issuer: did:key:z"), "{stderr}");
     assert!(!doc.exists(), "document written without consent");
     let anchor = stderr
@@ -152,5 +155,110 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
     ]);
     assert_eq!(out.status.code(), Some(1));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Keygen + `attest issue`, returning the signed document.
+fn issue_doc(
+    dir: &std::path::Path,
+    key: &str,
+    audience: &str,
+    extra: &[&str],
+) -> Result<serde_json::Value, String> {
+    let key_path = dir.join(key);
+    if !key_path.exists() {
+        let out = run(&[
+            "keygen",
+            "--private-key",
+            key_path.to_str().unwrap(),
+            "--public-key",
+            dir.join(format!("{key}.pub")).to_str().unwrap(),
+        ]);
+        assert!(out.status.success());
+    }
+    let mut args = vec![
+        "attest",
+        "issue",
+        "--key-file",
+        key_path.to_str().unwrap(),
+        "--purpose",
+        "fraud-prevention",
+        "--audience",
+        audience,
+        "--consent",
+    ];
+    args.extend_from_slice(extra);
+    let out = run(&args);
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[test]
+fn two_services_cannot_match_the_signer() {
+    let dir = scratch("unlinkable");
+    let shop = issue_doc(&dir, "a.key", "shop-one", &[]).unwrap();
+    let bank = issue_doc(&dir, "a.key", "bank-two", &[]).unwrap();
+    assert_ne!(shop["iss"], bank["iss"]);
+    assert_ne!(shop["sigs"][0]["by"], bank["sigs"][0]["by"]);
+    // One service can still pin: same DID next time, and `attest did`
+    // prints it without issuing anything.
+    let again = issue_doc(&dir, "a.key", "shop-one", &[]).unwrap();
+    assert_eq!(shop["iss"], again["iss"]);
+    let out = run(&[
+        "attest",
+        "did",
+        "--key-file",
+        dir.join("a.key").to_str().unwrap(),
+        "--audience",
+        "shop-one",
+    ]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        shop["iss"].as_str().unwrap()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consent_text_shows_id_challenge_and_reference() {
+    let dir = scratch("disclosure");
+    let nonce = "challenge-token-0123456789";
+    let exception_ref = "bhote-0123456789abcdef";
+    let doc = issue_doc(
+        &dir,
+        "a.key",
+        "example-service",
+        &["--nonce", nonce, "--exception-ref", exception_ref],
+    )
+    .unwrap();
+    let text = doc["consent_text"].as_str().unwrap();
+    for shown in [
+        doc["iss"].as_str().unwrap(),
+        nonce,
+        exception_ref,
+        &doc["iat"].to_string(),
+        &doc["exp"].to_string(),
+    ] {
+        assert!(text.contains(shown), "consent text omits {shown}: {text}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn identifier_in_exception_ref_is_refused() {
+    let dir = scratch("exception-ref");
+    let err = issue_doc(
+        &dir,
+        "a.key",
+        "example-service",
+        &["--exception-ref", "serial:ABC123/machine-id-9f8e7d"],
+    )
+    .expect_err("identifier-like exception_ref was signed");
+    assert!(err.contains("exception_ref"), "{err}");
+    // Refused before the text is shown: nobody is asked to agree to it.
+    assert!(!err.contains("consent text:"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -21,9 +21,10 @@ yara = ["dep:yara-x"]
 # Off by default so the stock binary keeps its minimal dependency set.
 ebpf = ["dep:pid-event-policy", "dep:bpf-ringbuf-drain", "dep:aya", "dep:bytemuck", "dep:tokio"]
 # Optional honest device-check attestation: `bhote attest issue|verify`
-# (SDF/1 signed document via xip-core). Off by default so the stock
-# binary keeps its minimal dependency set. See docs/ATTESTATION.md.
-attest = ["dep:xip-core"]
+# (SDF/1 signed document via xip-core, per-audience keys via hkdf). Off
+# by default so the stock binary keeps its minimal dependency set. See
+# docs/ATTESTATION.md.
+attest = ["dep:xip-core", "dep:hkdf"]
 
 [dependencies]
 anyhow = "1"
@@ -51,3 +52,4 @@ bhote-secrets = { version = "0.1.0", path = "../crates/bhote-secrets" }
 bhote-posture = { version = "0.1.0", path = "../crates/bhote-posture" }
 bhote-observe = { version = "0.1.0", path = "../crates/bhote-observe" }
 xip-core = { version = "0.1.0", optional = true }
+hkdf = { version = "0.12", optional = true }

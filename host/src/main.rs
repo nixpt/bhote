@@ -870,7 +870,8 @@ enum AttestCmd {
     /// text to stderr and refuses to sign without `--consent`.
     Issue {
         /// Private key file (32 raw bytes or 64 hex chars; see
-        /// `bhote keygen`). Its did:key is the issuer verifiers pin.
+        /// `bhote keygen`). A separate signing key is derived from it for
+        /// each audience; `bhote attest did` prints the one to pin.
         #[arg(long)]
         key_file: PathBuf,
         /// Declared purpose: fraud-prevention|account-recovery|
@@ -888,8 +889,9 @@ enum AttestCmd {
         /// Verifier challenge token to bind into the document.
         #[arg(long)]
         nonce: Option<String>,
-        /// Behavior-registry entry id or signed-exception id this
-        /// attestation is issued under (docs/ATTESTATION.md).
+        /// Behavior-registry entry id (bhote-<16 hex>) or signed-exception
+        /// id (EX-<digits>) this attestation is issued under
+        /// (docs/ATTESTATION.md).
         #[arg(long)]
         exception_ref: Option<String>,
         /// Lifetime in seconds (1..=3600).
@@ -913,6 +915,17 @@ enum AttestCmd {
         /// Output path for the signed document (stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Print the issuer did:key this key file uses for one audience: the
+    /// value that service pins as `--anchor`. Other audiences get a
+    /// different, unlinkable DID.
+    Did {
+        /// Private key file, as for `attest issue`.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Service identifier, exactly as passed to `attest issue`.
+        #[arg(long)]
+        audience: String,
     },
     /// Verify a signed device-check document against pinned issuer
     /// anchors and this verifier's audience. Prints JSON
@@ -2421,7 +2434,7 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             input_capability,
             out,
         } => {
-            let identity = attest::load_identity(&key_file)?;
+            let master = attest::load_master_key(&key_file)?;
             let mut checks = attest::Checks::detect();
             if let Some(v) = platform {
                 checks.platform = v;
@@ -2449,13 +2462,8 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             let iat = exceptions::now_unix();
             // The consent text is user-visible before anything is
             // signed, and the signed bytes embed this exact text.
-            let text = attest::consent_text(
-                &draft.purpose,
-                &draft.audience,
-                &draft.checks,
-                iat + draft.ttl_secs,
-            );
-            eprintln!("issuer: {}", identity.did());
+            let text = attest::draft_consent_text(&master, &draft, iat)?;
+            eprintln!("issuer: {}", master.identity_for(&draft.audience)?.did());
             eprintln!("consent text: {text}");
             if !consent {
                 eprintln!(
@@ -2464,7 +2472,7 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
                 );
                 return Ok(ExitCode::from(2));
             }
-            let bytes = attest::issue(&identity, &draft, iat)?;
+            let bytes = attest::issue(&master, &draft, iat)?;
             if let Some(path) = out {
                 fs::write(&path, &bytes)
                     .with_context(|| format!("write attestation {}", path.display()))?;
@@ -2472,6 +2480,11 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             } else {
                 println!("{}", String::from_utf8_lossy(&bytes));
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        AttestCmd::Did { key_file, audience } => {
+            let master = attest::load_master_key(&key_file)?;
+            println!("{}", master.identity_for(&audience)?.did());
             Ok(ExitCode::SUCCESS)
         }
         AttestCmd::Verify {

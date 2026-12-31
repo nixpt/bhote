@@ -119,8 +119,8 @@ SDF/1 document (`bhote.device-check` v1) issued and verified with
 `bhote attest issue|verify` (optional `attest` feature); see
 [ATTESTATION.md](ATTESTATION.md). The link between the two systems is
 explicit and auditable in both directions: an attestation may carry
-`exception_ref` naming a registry entry id (or a signed-exception
-id), and a signed exception suppressing a device-check finding for a
+`exception_ref` naming a registry entry id (or an `EX-<digits>`
+signed-exception id), and a signed exception suppressing a device-check finding for a
 reviewed integration should cite the attestation `doc_id` in its
 `reason`. Neither side bypasses the other — an attestation does not
 suppress findings by itself, and an exception does not make an
