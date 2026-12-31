@@ -104,7 +104,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/LINUX-GUARDS.md](docs/LINUX-GUARDS.md) — Linux fingerprint guards design (waves)
 - [docs/FINGERPRINT-MASK.md](docs/FINGERPRINT-MASK.md) — Wave 3 fingerprint-mask fragment, breakage, limits
 - [docs/WEB-FINGERPRINT.md](docs/WEB-FINGERPRINT.md) — Wave 7 web fingerprint guards: browser-probe sources, beacon URLs, CNAME cloaking
-- [docs/ATTESTATION.md](docs/ATTESTATION.md) — honest anti-fraud device-check attestation (`bhote attest`, SDF/1 `bhote.device-check` v1): declared purpose, consent in the signed bytes, category-only fields, a separate signing key for each service
+- [docs/ATTESTATION.md](docs/ATTESTATION.md) — honest anti-fraud device-check attestation (`bhote attest`, SDF/1 `bhote.device-check` v1): declared purpose, consent in the signed bytes, category-only fields, a separate signing key for each site and its key history
 - [docs/RUNTIME-CORRELATION.md](docs/RUNTIME-CORRELATION.md) — Wave 8 runtime correlation: per-PID sweep accumulation, egress/input/cloaked escalation, eBPF bridge
 - [docs/AUDIT-AND-POSTURE.md](docs/AUDIT-AND-POSTURE.md) — `bhote-agent-audit`, `bhote-secrets`, and `bhote-posture`
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contribution rules, local test suite, and release workflow

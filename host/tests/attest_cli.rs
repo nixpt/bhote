@@ -8,6 +8,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+const SHOP: &str = "https://shop.example";
+/// Any well-formed value works: nothing here looks up a site's keys.
+const LINEAGE: &str = "sha256:0101010101010101010101010101010101010101010101010101010101010101";
+
 fn bhote() -> Command {
     Command::new(env!("CARGO_BIN_EXE_bhote"))
 }
@@ -52,7 +56,9 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
         "--purpose",
         "fraud-prevention",
         "--audience",
-        "example-service",
+        SHOP,
+        "--lineage",
+        LINEAGE,
         "--out",
         doc.to_str().unwrap(),
     ]);
@@ -60,7 +66,7 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("consent text:"), "{stderr}");
     assert!(
-        stderr.contains("an ID made for example-service only"),
+        stderr.contains("an ID made for https://shop.example only"),
         "{stderr}"
     );
     assert!(stderr.contains("issuer: did:key:z"), "{stderr}");
@@ -81,7 +87,9 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
         "--purpose",
         "fraud-prevention",
         "--audience",
-        "example-service",
+        SHOP,
+        "--lineage",
+        LINEAGE,
         "--nonce",
         "challenge-token-0123456789",
         "--exception-ref",
@@ -108,7 +116,7 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
         "--anchor",
         &anchor,
         "--audience",
-        "example-service",
+        SHOP,
         "--purpose",
         "fraud-prevention",
         "--nonce",
@@ -136,7 +144,7 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
         "--anchor",
         &anchor,
         "--audience",
-        "other-service",
+        "https://bank.example",
     ]);
     assert_eq!(out.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -151,7 +159,7 @@ fn issue_requires_consent_and_verify_binds_anchor_and_audience() {
         "--anchor",
         "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
         "--audience",
-        "example-service",
+        SHOP,
     ]);
     assert_eq!(out.status.code(), Some(1));
 
@@ -185,6 +193,8 @@ fn issue_doc(
         "fraud-prevention",
         "--audience",
         audience,
+        "--lineage",
+        LINEAGE,
         "--consent",
     ];
     args.extend_from_slice(extra);
@@ -198,13 +208,13 @@ fn issue_doc(
 #[test]
 fn two_services_cannot_match_the_signer() {
     let dir = scratch("unlinkable");
-    let shop = issue_doc(&dir, "a.key", "shop-one", &[]).unwrap();
-    let bank = issue_doc(&dir, "a.key", "bank-two", &[]).unwrap();
+    let shop = issue_doc(&dir, "a.key", SHOP, &[]).unwrap();
+    let bank = issue_doc(&dir, "a.key", "https://bank.example", &[]).unwrap();
     assert_ne!(shop["iss"], bank["iss"]);
     assert_ne!(shop["sigs"][0]["by"], bank["sigs"][0]["by"]);
     // One service can still pin: same DID next time, and `attest did`
     // prints it without issuing anything.
-    let again = issue_doc(&dir, "a.key", "shop-one", &[]).unwrap();
+    let again = issue_doc(&dir, "a.key", SHOP, &[]).unwrap();
     assert_eq!(shop["iss"], again["iss"]);
     let out = run(&[
         "attest",
@@ -212,7 +222,9 @@ fn two_services_cannot_match_the_signer() {
         "--key-file",
         dir.join("a.key").to_str().unwrap(),
         "--audience",
-        "shop-one",
+        SHOP,
+        "--lineage",
+        LINEAGE,
     ]);
     assert!(out.status.success());
     assert_eq!(
@@ -230,7 +242,7 @@ fn consent_text_shows_id_challenge_and_reference() {
     let doc = issue_doc(
         &dir,
         "a.key",
-        "example-service",
+        SHOP,
         &["--nonce", nonce, "--exception-ref", exception_ref],
     )
     .unwrap();
@@ -253,12 +265,86 @@ fn identifier_in_exception_ref_is_refused() {
     let err = issue_doc(
         &dir,
         "a.key",
-        "example-service",
+        SHOP,
         &["--exception-ref", "serial:ABC123/machine-id-9f8e7d"],
     )
     .expect_err("identifier-like exception_ref was signed");
     assert!(err.contains("exception_ref"), "{err}");
     // Refused before the text is shown: nobody is asked to agree to it.
     assert!(!err.contains("consent text:"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lineage_is_required_and_changes_the_id() {
+    let dir = scratch("lineage");
+    let shop = issue_doc(&dir, "a.key", SHOP, &[]).unwrap();
+    let key = dir.join("a.key");
+    let did = |extra: &[&str]| {
+        let mut args = vec!["attest", "did", "--key-file", key.to_str().unwrap()];
+        args.extend_from_slice(&["--audience", SHOP]);
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    // Leaving it out is an error, not an ID made from the address alone.
+    let out = did(&[]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--lineage"));
+    let out = did(&["--lineage", "sha256:01"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    // A new owner of the same address has other keys, so another ID.
+    let out = did(&["--lineage", &LINEAGE.replace("01", "02")]);
+    assert!(out.status.success());
+    let new_owner = String::from_utf8(out.stdout).unwrap();
+    assert!(new_owner.starts_with("did:key:z"), "{new_owner}");
+    assert_ne!(new_owner.trim(), shop["iss"].as_str().unwrap());
+    // The site cannot read the lineage from the document.
+    assert!(
+        !shop
+            .to_string()
+            .contains(LINEAGE.trim_start_matches("sha256:"))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_a_canonical_origin_is_signed_or_verified() {
+    let dir = scratch("origin");
+    let doc = issue_doc(&dir, "a.key", SHOP, &[]).unwrap();
+    let file = dir.join("doc.json");
+    fs::write(&file, doc.to_string()).unwrap();
+    let verify = |audience: &str| {
+        run(&[
+            "attest",
+            "verify",
+            "--file",
+            file.to_str().unwrap(),
+            "--anchor",
+            doc["iss"].as_str().unwrap(),
+            "--audience",
+            audience,
+        ])
+    };
+    assert!(verify(SHOP).status.success());
+    for bad in [
+        "example-service",
+        "https://shop.example/",
+        "https://shop.example:443",
+        "https://Shop.example",
+        "http://localhost:8080",
+    ] {
+        let err = issue_doc(&dir, "a.key", bad, &[]).expect_err(bad);
+        assert!(err.contains("audience"), "{err}");
+        assert!(!err.contains("consent text:"), "{err}");
+        // `verify` keeps its contract: JSON on stdout and exit 1.
+        let out = verify(bad);
+        assert_eq!(out.status.code(), Some(1), "{bad}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+    }
+    let local = issue_doc(&dir, "a.key", "http://localhost:8080", &["--dev-localhost"]).unwrap();
+    assert_eq!(local["audience"], "http://localhost:8080");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -35,7 +35,7 @@ Closed schema — common SDF members plus exactly:
 |---|---|
 | `exp` | required; `exp - iat` must be 1..=3600 seconds |
 | `purpose` | one of `fraud-prevention`, `account-recovery`, `abuse-prevention`, `transaction-risk` |
-| `audience` | service identifier, 1–128 chars of `[A-Za-z0-9._:-]`; the verifier must present the same audience |
+| `audience` | the site's web origin in canonical form, at most 267 characters ([below](#the-audience-is-a-web-origin)); the verifier must present the same audience |
 | `consent` | must be `true` |
 | `consent_text` | the exact user-visible consent text, generated canonically from the document's own fields (below) |
 | `checks` | exactly the five category members below, each from its enum |
@@ -73,39 +73,123 @@ and honest (build-target platform; container/VM only when a marker is
 plainly present; everything else `unknown` unless the user declares
 it with a flag). Nothing is probed covertly to fill these in.
 
-## One key per service
+## The audience is a web origin
 
-A signature needs a public key, and a public key is an identifier. If
-one key signed for every service, two services could compare documents
-and match the person, whatever the categories say. So the key file is a
-**master key that never signs**. For each audience bhote derives a
-separate Ed25519 key:
+The audience names the site by its address, in exactly one spelling:
 
 ```text
-seed = HKDF-SHA256(salt = "bhote.device-check/audience-key/v1",
-                   ikm  = 32-byte master key,
-                   info = audience)
+https://<host>[:<port>]        https://shop.example
+                               https://shop.example:8443
 ```
 
-- **Across services:** documents for `shop-one` and `bank-two` carry
-  unrelated DIDs. Nobody without the master key can tell that they come
-  from one key file, not even someone holding its public key.
-- **Within one service:** the DID is the same every time. That is what
-  lets a service pin it, and it means **that service can recognize you
-  on every visit**. The consent text says so and shows the DID.
+- **Scheme:** `https` only.
+- **Host:** a full domain name in lowercase ASCII, at most 253
+  characters, with labels of 1–63 characters that don't start or end
+  with `-`. International names use their `xn--` form, which must decode
+  as punycode.
+- **Port:** 1–65535 without leading zeros. 443 is the default and must
+  be left out.
+- **Nothing else:** no trailing `/` or `.`, path, query, user name or IP
+  address.
 
-`bhote attest did --key-file K --audience A` prints the DID for one
-service, which is what that service pins as `--anchor`. What this costs:
+Anything else is refused, on both sides, and never tidied up.
+`https://Shop.example`, `https://shop.example/` and
+`https://shop.example:443` all mean `https://shop.example`, but the exact
+bytes go into the signing key. If bhote repaired them and another program
+repaired them slightly differently, one person would get two IDs at one
+site. A page's own `location.origin` is already in this form.
 
-- An issuer known to several services gives each its own DID. There is
+Four kinds of address that browsers do open are refused as well:
+
+- names without a dot, like `https://intranet`, because they are a
+  different machine on every network
+- names under `localhost`
+- names with an underscore, which IDNA host names can't have
+- names whose last part starts with a digit, which no public domain does
+  and browsers may read as an IP address
+
+They can be allowed later without changing any ID. The reverse is not
+true, so v1 starts strict. What bhote does **not** check is whether an
+`xn--` name is one that IDNA allows, because that needs Unicode tables.
+Two sites can't be mixed up through that gap: different bytes are
+different names in DNS.
+
+For testing a site on your own machine, `--dev-localhost` also accepts
+`http://localhost` and `http://127.0.0.1`, with an optional port other
+than 80. It is off by default, and `verify` needs it too.
+
+## One key per site and key history
+
+A signature needs a public key, and a public key is an identifier. If
+one key signed for every site, two sites could compare documents and
+match the person, whatever the categories say. So the key file is a
+**master key that never signs**. For each audience and lineage bhote
+derives a separate Ed25519 key:
+
+```text
+seed = HKDF-SHA256(salt = "bhote.device-check/audience-key/v2",
+                   ikm  = 32-byte master key,
+                   info = len(audience) || audience ||
+                          len(lineage)  || lineage)
+```
+
+`audience` is the origin's ASCII bytes, `lineage` is 32 bytes, and each
+length is 4 bytes, big-endian. With the lengths in front, no two
+different pairs can give the same input.
+
+- **Across sites:** documents for `https://shop.example` and
+  `https://bank.example` carry unrelated DIDs. Nobody without the master
+  key can tell that they come from one key file, not even someone holding
+  its public key. Subdomains, `www.` and other ports are different sites
+  here.
+- **Within one site:** the DID is the same every time. That is what
+  lets a site pin it, and it means **that site can recognize you on
+  every visit**. The consent text says so and shows the DID.
+- **After a domain changes hands:** the new owner has different keys, so
+  a different lineage, and sees a different DID for the same person.
+
+### The lineage
+
+A site's **lineage** is the SHA-256 of the first key that was confirmed
+for its origin, over the raw 32 bytes of its Ed25519 public key. It is
+written `sha256:` plus 64 lowercase hex digits. The hash of empty input
+is refused, because that is what a failed `... | sha256sum` prints. When a site changes keys
+and the new key is vouched for by the old one, the lineage stays the
+same. A key that nothing vouches for starts a new lineage.
+
+bhote does not fetch, pin or check a site's keys yet, so `--lineage` is
+**what you say it is**. The protection above holds only if the value
+really comes from the site's first key and you keep using it. It is
+required, and leaving it out is an error: an ID made from the address
+alone is what the lineage exists to prevent.
+
+The lineage is not in the document. It differs between people, depending
+on whether they first came before or after a site's keys changed, so
+signing it would tell the site something about them. The site has no use
+for it either: it pins the DID. For the same reason `verify` takes no
+lineage. `attest issue` prints it to stderr, beside the consent text.
+
+`bhote attest did --key-file K --audience A --lineage L` prints the DID
+for one site, which is what that site pins as `--anchor`. What this
+costs:
+
+- An issuer known to several sites gives each its own DID. There is
   no single DID to publish, and the key file's own public key
   (`attest.pub`) is not an anchor.
-- The audience string is part of the key. If a service renames itself,
-  its users' DIDs change and it has to pin them again.
-- Replacing the key file changes the DID at every service at once.
+- If a site moves to another address, or loses its keys and starts over
+  with new ones, its users' DIDs change and it has to pin them again.
+- Replacing the key file changes the DID at every site at once.
+- A backup needs the lineages as well as the key file. For a site that
+  has changed keys since you first used it, today's key gives another DID.
 
-The salt and the exact audience bytes are frozen by a test, because
-changing either would silently change every pinned DID.
+The salt, the encoding and the exact bytes are frozen by a test, because
+changing any of them would silently change every pinned DID.
+
+**IDs from earlier builds of this branch are gone.** The v1 derivation
+took a free-form service name and no lineage. Every DID it gave has
+changed, no option brings it back, and documents issued for such names
+are refused. A site that pinned one has to pin the new one. No release
+contained v1, so the document itself stays `bhote.device-check` v1.
 
 ## Consent is in the signed bytes
 
@@ -113,14 +197,14 @@ The consent text is generated deterministically from every member that
 can vary: the signer's DID, purpose, audience, checks, issue and expiry
 times, and `nonce` and `exception_ref` when present. For example:
 
-> I consent to share a signed device check with example-service for
+> I consent to share a signed device check with https://shop.example for
 > fraud-prevention. The only device details it states are these
 > categories: platform=linux, form_factor=laptop,
 > virtualization=unknown, automation=unknown,
 > input_capability=keyboard-pointer. It is signed as did:key:z6Mk...,
-> an ID made for example-service only: example-service can recognize me
-> by it each time I use it there, and other services get a different
-> ID. It repeats the challenge the service gave me: challenge-token-0123456789.
+> an ID made for https://shop.example only: https://shop.example can
+> recognize me by it each time I use it there, and other services get a
+> different ID. It repeats the challenge the service gave me: challenge-token-0123456789.
 > It names the registry or exception entry bhote-0123456789abcdef. It is
 > issued at unix time 1791288000 and expires at unix time 1791288600.
 
@@ -144,15 +228,21 @@ cargo build --release --manifest-path host/Cargo.toml --features attest
 ./host/target/release/bhote keygen \
   --private-key ./attest.key --public-key ./attest.pub
 
-# The issuer DID for one service, for that service to pin.
+# The site's lineage, from its public key file as `bhote keygen` writes it.
+LINEAGE="sha256:$(xxd -r -p ./site.pub | sha256sum | cut -d' ' -f1)"
+
+# The issuer DID for one site, for that site to pin.
 ./host/target/release/bhote attest did \
-  --key-file ./attest.key --audience example-service
+  --key-file ./attest.key \
+  --audience https://shop.example \
+  --lineage "$LINEAGE"
 
 # Issue. Without --consent this prints the consent text and refuses.
 ./host/target/release/bhote attest issue \
   --key-file ./attest.key \
   --purpose fraud-prevention \
-  --audience example-service \
+  --audience https://shop.example \
+  --lineage "$LINEAGE" \
   --nonce <verifier-challenge-token> \
   --consent \
   --out ./device-check.json
@@ -162,7 +252,7 @@ cargo build --release --manifest-path host/Cargo.toml --features attest
 ./host/target/release/bhote attest verify \
   --file ./device-check.json \
   --anchor did:key:z... \
-  --audience example-service \
+  --audience https://shop.example \
   --purpose fraud-prevention \
   --nonce <verifier-challenge-token>
 ```
@@ -231,9 +321,12 @@ and expiring.
   matching people by signer. They do not make a person anonymous to one
   service, and services can still match people by other means: an email
   address, an IP address, or two documents issued at the same moment.
-- **Check the audience name.** Services that agree to ask for the same
-  audience string get the same DID. The consent text shows the name:
-  refuse one that is not the service you are using.
+- **Check the address.** Sites that agree to ask for the same audience get
+  the same DID, and bhote does not know which page you are on. The consent
+  text shows the address: refuse one that is not the site you are using.
+  An `xn--` name is shown as it is, not as the letters it stands for.
+- **A lineage is only as good as its source.** Someone who takes over a
+  domain and also has its old keys still looks like the same site.
 - **A verifier cannot see how a key was made.** A different issuer
   program could sign for every service with one key and still print
   this text. The separation protects people who issue with bhote; it is

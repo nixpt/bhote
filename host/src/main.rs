@@ -24,6 +24,8 @@ mod yara;
 mod ebpf;
 #[cfg(feature = "attest")]
 mod attest;
+#[cfg(feature = "attest")]
+mod origin;
 mod signing;
 mod trap;
 mod destructive;
@@ -871,17 +873,28 @@ enum AttestCmd {
     Issue {
         /// Private key file (32 raw bytes or 64 hex chars; see
         /// `bhote keygen`). A separate signing key is derived from it for
-        /// each audience; `bhote attest did` prints the one to pin.
+        /// each audience and lineage; `bhote attest did` prints the one
+        /// to pin.
         #[arg(long)]
         key_file: PathBuf,
         /// Declared purpose: fraud-prevention|account-recovery|
         /// abuse-prevention|transaction-risk.
         #[arg(long, value_parser = ["fraud-prevention", "account-recovery", "abuse-prevention", "transaction-risk"])]
         purpose: String,
-        /// Service identifier this document is issued for; verifiers
-        /// must present the same audience.
+        /// Web origin of the site this document is for, exactly as
+        /// https://host or https://host:port; verifiers must present the
+        /// same audience.
         #[arg(long)]
         audience: String,
+        /// The site's key lineage: `sha256:` and the hash of the first key
+        /// confirmed for this site (docs/ATTESTATION.md). A different
+        /// lineage is a different ID, so there is no default.
+        #[arg(long)]
+        lineage: String,
+        /// Also accept http://localhost and http://127.0.0.1 as the
+        /// audience, for a developer testing on their own machine.
+        #[arg(long)]
+        dev_localhost: bool,
         /// Explicit consent to the printed consent text. Without it,
         /// the text is printed and nothing is signed (exit 2).
         #[arg(long)]
@@ -916,16 +929,23 @@ enum AttestCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Print the issuer did:key this key file uses for one audience: the
-    /// value that service pins as `--anchor`. Other audiences get a
-    /// different, unlinkable DID.
+    /// Print the issuer did:key this key file uses for one audience and
+    /// lineage: the value that site pins as `--anchor`. Any other audience
+    /// or lineage gets a different, unlinkable DID.
     Did {
         /// Private key file, as for `attest issue`.
         #[arg(long)]
         key_file: PathBuf,
-        /// Service identifier, exactly as passed to `attest issue`.
+        /// Web origin, exactly as passed to `attest issue`.
         #[arg(long)]
         audience: String,
+        /// Key lineage, exactly as passed to `attest issue`.
+        #[arg(long)]
+        lineage: String,
+        /// Also accept http://localhost and http://127.0.0.1 as the
+        /// audience, for a developer testing on their own machine.
+        #[arg(long)]
+        dev_localhost: bool,
     },
     /// Verify a signed device-check document against pinned issuer
     /// anchors and this verifier's audience. Prints JSON
@@ -938,10 +958,14 @@ enum AttestCmd {
         /// there is no default trust anchor).
         #[arg(long, required = true)]
         anchor: Vec<String>,
-        /// This verifier's service identifier; must match the
-        /// document's declared audience.
+        /// This verifier's web origin (https://host or
+        /// https://host:port); must match the document's audience.
         #[arg(long)]
         audience: String,
+        /// Also accept http://localhost and http://127.0.0.1 as the
+        /// audience, for a developer testing on their own machine.
+        #[arg(long)]
+        dev_localhost: bool,
         /// Expected declared purpose, when the verifier requires one.
         #[arg(long)]
         purpose: Option<String>,
@@ -2423,6 +2447,8 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             key_file,
             purpose,
             audience,
+            lineage,
+            dev_localhost,
             consent,
             nonce,
             exception_ref,
@@ -2453,7 +2479,8 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             }
             let draft = attest::Draft {
                 purpose,
-                audience,
+                audience: origin::Origin::parse(&audience, dev_localhost)?,
+                lineage: origin::Lineage::parse(&lineage)?,
                 checks,
                 nonce,
                 exception_ref,
@@ -2463,7 +2490,9 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             // The consent text is user-visible before anything is
             // signed, and the signed bytes embed this exact text.
             let text = attest::draft_consent_text(&master, &draft, iat)?;
-            eprintln!("issuer: {}", master.identity_for(&draft.audience)?.did());
+            let identity = master.identity_for(&draft.audience, &draft.lineage)?;
+            eprintln!("issuer: {}", identity.did());
+            eprintln!("site key lineage (not in the document): {}", draft.lineage);
             eprintln!("consent text: {text}");
             if !consent {
                 eprintln!(
@@ -2482,15 +2511,23 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        AttestCmd::Did { key_file, audience } => {
+        AttestCmd::Did {
+            key_file,
+            audience,
+            lineage,
+            dev_localhost,
+        } => {
             let master = attest::load_master_key(&key_file)?;
-            println!("{}", master.identity_for(&audience)?.did());
+            let audience = origin::Origin::parse(&audience, dev_localhost)?;
+            let lineage = origin::Lineage::parse(&lineage)?;
+            println!("{}", master.identity_for(&audience, &lineage)?.did());
             Ok(ExitCode::SUCCESS)
         }
         AttestCmd::Verify {
             file,
             anchor,
             audience,
+            dev_localhost,
             purpose,
             nonce,
             exception_ref,
@@ -2505,13 +2542,16 @@ fn cmd_attest(cmd: AttestCmd) -> Result<ExitCode> {
                 fs::read(&file).with_context(|| format!("read attestation {file}"))?
             };
             let anchors: Vec<&str> = anchor.iter().map(String::as_str).collect();
-            let expect = attest::Expect {
-                audience,
-                purpose,
-                nonce,
-                exception_ref,
-            };
-            match attest::verify(&bytes, &anchors, &expect, exceptions::now_unix()) {
+            let result = origin::Origin::parse(&audience, dev_localhost).and_then(|audience| {
+                let expect = attest::Expect {
+                    audience,
+                    purpose,
+                    nonce,
+                    exception_ref,
+                };
+                attest::verify(&bytes, &anchors, &expect, exceptions::now_unix())
+            });
+            match result {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                     Ok(ExitCode::SUCCESS)

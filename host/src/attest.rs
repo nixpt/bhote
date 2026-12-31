@@ -14,6 +14,9 @@
 //! that never signs: each audience gets its own derived key, so two services
 //! that compare documents see unrelated DIDs. Within one audience the DID is
 //! stable (that is what makes it pinnable), and the consent text says so.
+//! An audience is a web origin, and the key also depends on that site's key
+//! lineage, so a new owner of an old domain does not inherit its visitors'
+//! DIDs (see [`crate::origin`]).
 //!
 //! Format: SDF/1 via `xip-core` (optional `attest` cargo feature). bhote
 //! registers its own type, `bhote.device-check` v1, in an SDF registry;
@@ -36,6 +39,7 @@
 //! no hardware root of trust here. What it buys over covert probing is
 //! declaration, consent, expiry, audience binding, and auditability.
 
+use crate::origin::{Lineage, Origin};
 use anyhow::{Context, Result, bail};
 use hkdf::Hkdf;
 use serde::Serialize;
@@ -55,7 +59,9 @@ pub const MAX_TTL_SECS: i64 = 3600;
 pub const DEFAULT_TTL_SECS: i64 = 600;
 /// HKDF salt separating per-audience attestation keys from every other use
 /// of the same key file. Changing it changes every issuer DID.
-const AUDIENCE_KEY_SALT: &[u8] = b"bhote.device-check/audience-key/v1";
+///
+/// v1 took a free-form service name and no lineage. It was never released.
+const AUDIENCE_KEY_SALT: &[u8] = b"bhote.device-check/audience-key/v2";
 
 /// `bhote.device-check` v1. Closed schema: common SDF members
 /// (`type v iss iat`, plus `exp` made required here) and exactly the
@@ -173,7 +179,10 @@ impl Checks {
 #[derive(Debug, Clone)]
 pub struct Draft {
     pub purpose: String,
-    pub audience: String,
+    pub audience: Origin,
+    /// Selects the signing key and is not part of the document: it would tell
+    /// a site whether a person first came before or after its keys changed.
+    pub lineage: Lineage,
     pub checks: Checks,
     pub nonce: Option<String>,
     pub exception_ref: Option<String>,
@@ -190,19 +199,32 @@ impl MasterKey {
         MasterKey(bytes)
     }
 
-    /// The signing identity for one audience:
-    /// `HKDF-SHA256(salt = AUDIENCE_KEY_SALT, ikm = master, info = audience)`
-    /// used as an Ed25519 seed. The same key file and audience always give
-    /// the same DID; without the key file, DIDs for different audiences
-    /// cannot be linked to each other or to the key file's public key.
-    pub fn identity_for(&self, audience: &str) -> Result<XipIdentity> {
-        validate_audience(audience)?;
+    /// The signing identity for one audience and its key lineage:
+    /// `HKDF-SHA256(salt = AUDIENCE_KEY_SALT, ikm = master, info =
+    /// audience_key_info(audience, lineage))`, used as an Ed25519 seed. The
+    /// same key file, audience and lineage always give the same DID; without
+    /// the key file, DIDs that differ in audience or lineage cannot be linked
+    /// to each other or to the key file's public key.
+    pub fn identity_for(&self, audience: &Origin, lineage: &Lineage) -> Result<XipIdentity> {
+        let info = audience_key_info(audience.as_str().as_bytes(), lineage.as_bytes());
         let mut seed = [0u8; 32];
         Hkdf::<Sha256>::new(Some(AUDIENCE_KEY_SALT), &self.0)
-            .expand(audience.as_bytes(), &mut seed)
+            .expand(&info, &mut seed)
             .map_err(|e| anyhow::anyhow!("derive audience key: {e}"))?;
         Ok(XipIdentity::from_signing_key_bytes(seed))
     }
+}
+
+/// Each part with its length in front (4 bytes, big-endian), so that no two
+/// different pairs of parts give the same bytes.
+fn audience_key_info(audience: &[u8], lineage: &[u8]) -> Vec<u8> {
+    let mut info = Vec::with_capacity(8 + audience.len() + lineage.len());
+    for part in [audience, lineage] {
+        let len = u32::try_from(part.len()).expect("part is far below 4 GiB");
+        info.extend_from_slice(&len.to_be_bytes());
+        info.extend_from_slice(part);
+    }
+    info
 }
 
 /// Every value a document discloses that can differ between users, devices
@@ -276,21 +298,6 @@ fn validate_purpose(purpose: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_audience(audience: &str) -> Result<()> {
-    // A service identifier (name or domain-like), never free text: no
-    // spaces or punctuation that could smuggle a second statement into
-    // the consent text.
-    if audience.is_empty()
-        || audience.len() > 128
-        || !audience
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
-    {
-        bail!("audience must be 1-128 chars of [A-Za-z0-9._:-] (a service identifier)");
-    }
-    Ok(())
-}
-
 fn validate_nonce(nonce: &str) -> Result<()> {
     if nonce.len() < 16
         || nonce.len() > 128
@@ -325,7 +332,6 @@ fn validate_exception_ref(exception_ref: &str) -> Result<()> {
 
 fn validate_draft(draft: &Draft) -> Result<()> {
     validate_purpose(&draft.purpose)?;
-    validate_audience(&draft.audience)?;
     draft.checks.validate()?;
     if let Some(nonce) = &draft.nonce {
         validate_nonce(nonce)?;
@@ -346,7 +352,7 @@ fn validate_draft(draft: &Draft) -> Result<()> {
 /// a draft that `issue` would refuse, so nobody is asked to agree to it.
 pub fn draft_consent_text(master: &MasterKey, draft: &Draft, iat: i64) -> Result<String> {
     validate_draft(draft)?;
-    let identity = master.identity_for(&draft.audience)?;
+    let identity = master.identity_for(&draft.audience, &draft.lineage)?;
     Ok(consent_text(&disclosure(draft, identity.did(), iat)?))
 }
 
@@ -354,7 +360,7 @@ fn disclosure<'a>(draft: &'a Draft, iss: &'a str, iat: i64) -> Result<Disclosure
     Ok(Disclosure {
         iss,
         purpose: &draft.purpose,
-        audience: &draft.audience,
+        audience: draft.audience.as_str(),
         checks: &draft.checks,
         nonce: draft.nonce.as_deref(),
         exception_ref: draft.exception_ref.as_deref(),
@@ -370,7 +376,7 @@ fn disclosure<'a>(draft: &'a Draft, iss: &'a str, iat: i64) -> Result<Disclosure
 /// `--consent` flag.
 pub fn issue(master: &MasterKey, draft: &Draft, iat: i64) -> Result<Vec<u8>> {
     validate_draft(draft)?;
-    let identity = master.identity_for(&draft.audience)?;
+    let identity = master.identity_for(&draft.audience, &draft.lineage)?;
     let disclosure = disclosure(draft, identity.did(), iat)?;
     let mut payload = json!({
         "type": DEVICE_CHECK_TYPE,
@@ -379,7 +385,7 @@ pub fn issue(master: &MasterKey, draft: &Draft, iat: i64) -> Result<Vec<u8>> {
         "iat": iat,
         "exp": disclosure.exp,
         "purpose": draft.purpose,
-        "audience": draft.audience,
+        "audience": draft.audience.as_str(),
         "consent": true,
         "consent_text": consent_text(&disclosure),
         "checks": {
@@ -408,9 +414,12 @@ pub fn issue(master: &MasterKey, draft: &Draft, iat: i64) -> Result<Vec<u8>> {
 /// What a verifier expects, beyond a pinned anchor. `audience` is
 /// required: a document issued for one service must not verify at
 /// another. The rest are checked when supplied.
-#[derive(Debug, Clone, Default)]
+///
+/// There is no lineage here. A verifier pins the DID, which already depends
+/// on it, and has no way to check it.
+#[derive(Debug, Clone)]
 pub struct Expect {
-    pub audience: String,
+    pub audience: Origin,
     pub purpose: Option<String>,
     pub nonce: Option<String>,
     pub exception_ref: Option<String>,
@@ -491,7 +500,6 @@ pub fn verify(bytes: &[u8], anchors: &[&str], expect: &Expect, now: i64) -> Resu
     if anchors.is_empty() {
         bail!("no pinned anchor: pass at least one trusted issuer did:key");
     }
-    validate_audience(&expect.audience)?;
     let mut ctx = SdfContext::new();
     for anchor in anchors {
         ctx = ctx.anchor(*anchor);
@@ -513,8 +521,8 @@ pub fn verify(bytes: &[u8], anchors: &[&str], expect: &Expect, now: i64) -> Resu
         bail!("purpose mismatch: expected `{expected}`, document declares `{purpose}`");
     }
     let audience = string_member(p, "audience")?.to_string();
-    validate_audience(&audience)?;
-    if audience != expect.audience {
+    // `expect.audience` is canonical, so an equal string is too.
+    if audience != expect.audience.as_str() {
         bail!(
             "audience mismatch: document was issued for `{audience}`, \
              not `{}`",
@@ -614,9 +622,19 @@ mod tests {
         MasterKey::from_bytes([7; 32])
     }
 
-    /// The identity `master()` signs with for `example-service`.
+    const SHOP: &str = "https://shop.example";
+
+    fn origin(s: &str) -> Origin {
+        Origin::parse(s, false).unwrap()
+    }
+
+    fn lineage(byte: u8) -> Lineage {
+        Lineage::parse(&format!("sha256:{}", format!("{byte:02x}").repeat(32))).unwrap()
+    }
+
+    /// The identity `master()` signs with for `draft()`.
     fn identity() -> XipIdentity {
-        master().identity_for("example-service").unwrap()
+        master().identity_for(&origin(SHOP), &lineage(1)).unwrap()
     }
 
     /// Sign a hand-built payload, as an issuer that skips our checks would.
@@ -642,7 +660,8 @@ mod tests {
     fn draft() -> Draft {
         Draft {
             purpose: "fraud-prevention".to_string(),
-            audience: "example-service".to_string(),
+            audience: origin(SHOP),
+            lineage: lineage(1),
             checks: Checks {
                 platform: "linux".to_string(),
                 form_factor: "laptop".to_string(),
@@ -658,10 +677,19 @@ mod tests {
 
     fn expect() -> Expect {
         Expect {
-            audience: "example-service".to_string(),
+            audience: origin(SHOP),
             purpose: Some("fraud-prevention".to_string()),
             nonce: Some("challenge-token-0123456789".to_string()),
             exception_ref: Some("bhote-0123456789abcdef".to_string()),
+        }
+    }
+
+    fn audience_only() -> Expect {
+        Expect {
+            audience: origin(SHOP),
+            purpose: None,
+            nonce: None,
+            exception_ref: None,
         }
     }
 
@@ -686,7 +714,7 @@ mod tests {
     #[test]
     fn unpinned_or_missing_anchor_is_refused() {
         let other = MasterKey::from_bytes([8; 32])
-            .identity_for("example-service")
+            .identity_for(&origin(SHOP), &lineage(1))
             .unwrap();
         let bytes = issue(&master(), &draft(), IAT).unwrap();
         assert!(verify(&bytes, &[other.did()], &expect(), IAT).is_err());
@@ -701,7 +729,7 @@ mod tests {
         for (from, to) in [
             ("laptop", "server"),
             ("fraud-prevention", "abuse-prevention"),
-            ("example-service", "other-service"),
+            (SHOP, "https://bank.example"),
         ] {
             let bad = text.replacen(from, to, 1).into_bytes();
             assert!(
@@ -716,7 +744,7 @@ mod tests {
         let id = identity();
         let bytes = issue(&master(), &draft(), IAT).unwrap();
         let mut e = expect();
-        e.audience = "other-service".to_string();
+        e.audience = origin("https://bank.example");
         assert!(verify(&bytes, &[id.did()], &e, IAT).is_err());
         let mut e = expect();
         e.purpose = Some("account-recovery".to_string());
@@ -768,7 +796,7 @@ mod tests {
             let payload = json!({
                 "type": DEVICE_CHECK_TYPE, "v": 1, "iss": id.did(),
                 "iat": IAT, "exp": exp, "purpose": "fraud-prevention",
-                "audience": "example-service", "consent": true,
+                "audience": SHOP, "consent": true,
                 "consent_text": "anything", "checks": checks,
             });
             let payload = match Value::from_serde(&payload).unwrap() {
@@ -777,10 +805,7 @@ mod tests {
             };
             let doc = sdf::sign(&registry(), &payload, &id).unwrap();
             let bytes = sdf::to_jcs(&doc).unwrap();
-            let e = Expect {
-                audience: "example-service".to_string(),
-                ..Default::default()
-            };
+            let e = audience_only();
             assert!(verify(&bytes, &[id.did()], &e, IAT).is_err());
         }
     }
@@ -788,10 +813,7 @@ mod tests {
     #[test]
     fn consent_text_must_describe_the_document() {
         let id = identity();
-        let e = Expect {
-            audience: "example-service".to_string(),
-            ..Default::default()
-        };
+        let e = audience_only();
         // Re-signing an untouched payload verifies, so each refusal below
         // is about the one member that was changed.
         assert!(verify(&sign_raw(payload(&draft())), &[id.did()], &e, IAT).is_ok());
@@ -869,44 +891,110 @@ mod tests {
     }
 
     #[test]
-    fn each_audience_gets_its_own_unlinkable_key() {
-        let shop = wire(&Draft {
-            audience: "shop-one".to_string(),
-            ..draft()
-        });
-        let bank = wire(&Draft {
-            audience: "bank-two".to_string(),
-            ..draft()
-        });
-        assert_ne!(shop["iss"], bank["iss"]);
-        assert_ne!(shop["sigs"][0]["by"], bank["sigs"][0]["by"]);
-        // Neither document shows the key file's own DID, which would link
-        // them, nor the other's.
-        let root = XipIdentity::from_signing_key_bytes([7; 32]);
-        for (doc, other) in [(&shop, &bank), (&bank, &shop)] {
-            let text = doc.to_string();
-            assert!(!text.contains(root.did()));
-            assert!(!text.contains(other["iss"].as_str().unwrap()));
+    fn each_audience_and_lineage_gets_its_own_unlinkable_key() {
+        let did = |m: &MasterKey, a: &str, l: u8| {
+            m.identity_for(&origin(a), &lineage(l))
+                .unwrap()
+                .did()
+                .to_string()
+        };
+        // Stable for one origin and lineage, so it can be pinned.
+        assert_eq!(did(&master(), SHOP, 1), did(&master(), SHOP, 1));
+        // Any single difference gives an ID that matches none of the others.
+        let mut seen = std::collections::BTreeSet::from([
+            // The key file's own DID, which would link them all.
+            XipIdentity::from_signing_key_bytes([7; 32])
+                .did()
+                .to_string(),
+        ]);
+        for (key, audience, l) in [
+            (7, SHOP, 1),
+            (7, SHOP, 2),
+            (7, "https://bank.example", 1),
+            (7, "https://www.shop.example", 1),
+            (7, "https://checkout.shop.example", 1),
+            (7, "https://shop.example:8443", 1),
+            (7, "https://shop.example:8444", 1),
+            (8, SHOP, 1),
+        ] {
+            let did = did(&MasterKey::from_bytes([key; 32]), audience, l);
+            assert!(seen.insert(did), "{key} {audience} {l} repeats an ID");
         }
-        // Stable within one audience, so it can be pinned; different for
-        // another key file.
-        let did = |m: &MasterKey, a: &str| m.identity_for(a).unwrap().did().to_string();
-        assert_eq!(shop["iss"], did(&master(), "shop-one"));
-        assert_ne!(
-            did(&master(), "shop-one"),
-            did(&MasterKey::from_bytes([8; 32]), "shop-one")
-        );
-        assert!(master().identity_for("has spaces").is_err());
     }
 
-    /// Pins the derivation. If this fails, every DID that services have
-    /// pinned has changed: use a new salt and say so, don't edit the value.
+    /// The document must not carry the lineage: two people can have different
+    /// ones for one site, depending on when they first came.
+    #[test]
+    fn a_new_lineage_changes_only_the_signer() {
+        let before = wire(&draft());
+        let after = wire(&Draft {
+            lineage: lineage(2),
+            ..draft()
+        });
+        assert_ne!(before["iss"], after["iss"]);
+        for (doc, l) in [(&before, lineage(1)), (&after, lineage(2))] {
+            let hex = l.to_string().replace("sha256:", "");
+            assert!(!doc.to_string().contains(&hex));
+        }
+        // Everything else is the same once the DID is masked.
+        let mask = |doc: &serde_json::Value| {
+            let mut doc = doc.clone();
+            doc.as_object_mut().unwrap().remove("sigs");
+            doc.to_string().replace(doc["iss"].as_str().unwrap(), "ID")
+        };
+        assert_eq!(mask(&before), mask(&after));
+        // A site that pinned the old ID does not accept the new one.
+        let bytes = after.to_string().into_bytes();
+        assert!(verify(&bytes, &[identity().did()], &expect(), IAT).is_err());
+        assert!(verify(&bytes, &[after["iss"].as_str().unwrap()], &expect(), IAT).is_ok());
+    }
+
+    /// Moves the boundary through one fixed byte string: without the lengths,
+    /// every one of these pairs would derive the same key.
+    #[test]
+    fn audience_and_lineage_bytes_cannot_trade_places() {
+        let all = [SHOP.as_bytes(), lineage(1).as_bytes()].concat();
+        let infos: std::collections::BTreeSet<Vec<u8>> = (0..=all.len())
+            .map(|i| audience_key_info(&all[..i], &all[i..]))
+            .collect();
+        assert_eq!(infos.len(), all.len() + 1);
+        assert_ne!(audience_key_info(b"a", b"b"), audience_key_info(b"b", b"a"));
+    }
+
+    /// Pins the derivation. If this fails, every DID that sites have pinned
+    /// has changed: use a new salt and say so, don't edit the value. The
+    /// expected value comes from a separate implementation (Python's `hmac`
+    /// and OpenSSL's Ed25519), not from this code.
     #[test]
     fn audience_key_derivation_is_frozen() {
         assert_eq!(
             identity().did(),
-            "did:key:z6MkvvmFJHo1QnK7GQkwL64dYvMWoUddMyP6zLsi2zL2GreV"
+            "did:key:z6MkgB6suLC8FiWcEN6rq4waURsekzccfMpvJrKbmk3H7zcg"
         );
+    }
+
+    /// A pinned issuer that signs an audience in another spelling, and says
+    /// so in its consent text, is still refused.
+    #[test]
+    fn non_canonical_audience_in_a_document_is_refused() {
+        let id = identity();
+        for bad in [
+            "example-service",
+            "https://shop.example/",
+            "https://shop.example:443",
+            "https://Shop.example",
+            "https://shop.example.",
+            "http://shop.example",
+        ] {
+            let mut p = payload(&draft());
+            p["audience"] = json!(bad);
+            p["consent_text"] = json!(consent_text(&Disclosure {
+                audience: bad,
+                ..disclosure(&draft(), id.did(), IAT).unwrap()
+            }));
+            let err = verify(&sign_raw(p), &[id.did()], &expect(), IAT).unwrap_err();
+            assert!(err.to_string().contains("audience"), "{bad}: {err:#}");
+        }
     }
 
     #[test]
@@ -919,10 +1007,7 @@ mod tests {
         for good in ["bhote-0123456789abcdef", "EX-1", "EX-001", "EX-123456"] {
             assert!(issue(&master(), &with(good), IAT).is_ok(), "{good}");
         }
-        let e = Expect {
-            audience: "example-service".to_string(),
-            ..Default::default()
-        };
+        let e = audience_only();
         for bad in [
             "",
             "serial:ABC123/machine-id-9f8e7d",
@@ -964,16 +1049,13 @@ mod tests {
         let mut d = draft();
         d.purpose = "general-tracking".to_string();
         assert!(issue(&master(), &d, IAT).is_err());
-        let mut d = draft();
-        d.audience = "has spaces".to_string();
-        assert!(issue(&master(), &d, IAT).is_err());
         // Extra top-level member: refused at sign time by the closed
         // SDF schema.
         let exp = IAT + DEFAULT_TTL_SECS;
         let payload = json!({
             "type": DEVICE_CHECK_TYPE, "v": 1, "iss": id.did(),
             "iat": IAT, "exp": exp, "purpose": "fraud-prevention",
-            "audience": "example-service", "consent": true,
+            "audience": SHOP, "consent": true,
             "consent_text": "x", "checks": {}, "visitor_id": "abc",
         });
         let payload = match Value::from_serde(&payload).unwrap() {
