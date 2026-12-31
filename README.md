@@ -83,6 +83,7 @@ Host tests: `cargo test --manifest-path host/Cargo.toml`.
 | `agent-audit` | Audit & losslessly repair AI-agent permission configs (`~/.claude`, `~/.cece`, `~/.config/opencode`) |
 | `scan-secrets` | Zero-network secrets scanner (`BH-SEC-*`) and `.gitignore`-tracked VCS hygiene check (`--vcs`) |
 | `scan-theft` | Looks for code that steals credentials, or lets others: GitHub workflow files and code that starts by itself at install; NDJSON, exit 0/2/1 (docs/CREDENTIAL-THEFT.md) |
+| `ci-check` | The checks behind the GitHub action: theft, secrets and hidden prompts, read from git, compared with the base branch; annotations, summary, JSON, SARIF; exit 0/1/2 (docs/GITHUB-ACTION.md) |
 | `posture` | Evaluate declarative TOML/JSON host-posture rules (`process_allowlist`/`denylist`, `child_guard`, `network_guard`) |
 | `observe` | Ownership-aware Linux process-tree observation and cross-source verification (`procfs` vs cgroups) |
 
@@ -95,6 +96,7 @@ listed under [Capsules & Registry Dependencies](#capsules--registry-dependencies
 - [docs/EGRESS.md](docs/EGRESS.md) — egress allowlist and proxy
 - [docs/INSTALL-GATE.md](docs/INSTALL-GATE.md) — `bhote gate`
 - [docs/CREDENTIAL-THEFT.md](docs/CREDENTIAL-THEFT.md) — how credential theft works, what bhote stops, shows and misses
+- [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) — the GitHub action: setup, what fails a run, what it misses
 - [docs/PRIVILEGE-SPLIT.md](docs/PRIVILEGE-SPLIT.md) — systemd privilege split
 - [docs/REGISTRY.md](docs/REGISTRY.md) — behavior registry design
 - [docs/COVERAGE.md](docs/COVERAGE.md) — fingerprint-source coverage audit (shipped vs pending)
@@ -420,28 +422,41 @@ Notes:
 - **Egress allowlist:** `egress_mode: "proxy_allowlist"` + `allow_egress: ["api.example.com"]` profiles are validated by the host, and `bhote egress-proxy --allow api.example.com` runs the tested CONNECT proxy — but `bhote run` refuses to launch allowlist profiles until the veth wiring lands (fail closed; see [`docs/EGRESS.md`](docs/EGRESS.md)).
 - **Landlock `deny_read`:** `readonly_root: true` grants `READ` on `/` (Landlock cannot subtract paths under `/`). Pass `--allow-ro <path>` (repeatable) to switch to strict read-allowlist mode and genuinely block `/etc/machine-id`, `/sys/class/dmi`, and `/dev/tpm*`. A `fingerprint_mask`-enabled profile requires that allowlist (narrow: even `/usr` covers `/usr/lib/os-release`) and refuses `--best-effort`.
 
-## GitHub Action: diff-audit PR gate
+## GitHub Action: checks on pull requests
 
-Other repos can gate PRs on test-weakening / sandbox-weakening diffs:
+Four checks, each with its own switch: weakened tests and sandbox guards
+(`diff-audit`, on by default), credential theft, leaked secrets, and
+hidden prompts in files that coding agents read.
 
 ```yaml
-name: bhote diff-audit
+name: bhote
 on: pull_request
 permissions:
   contents: read
 jobs:
-  diff-audit:
+  bhote:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: nixpt/bhote@v0.19.1
-        # strict: "true" is the default (exit 1 on high/critical findings);
-        # base-ref defaults to the PR base SHA.
+          persist-credentials: false
+      - uses: nixpt/bhote@vX.Y.Z   # the newest release, or its commit
+        with:
+          theft: fail     # off, warn or fail
+          secrets: warn
+          prompts: warn
+          # diff-audit: "true" and strict: "true" are the defaults
 ```
 
-The action installs Crush via `nixpt/setup-crush`, diffs
+Only what the pull request adds can fail it. Nothing from the pull
+request is run, and a read-only token is enough, also for forks. The
+three newer checks use a ready-made program from the release, checked
+against a checksum that is part of the action. Findings can also go to
+GitHub's Security tab. [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md)
+has the setup, what fails a run, and what the checks miss.
+
+`diff-audit` installs Crush via `nixpt/setup-crush`, diffs
 `base...HEAD`, and runs `capsules/diff_audit.crush` with filesystem access
 confined to a temp root holding only the diff. The auditor's only
 dependency (`glob`) is vendored under `vendor/glob/` at the
@@ -450,7 +465,8 @@ itself performs no network fetch (`GLOB_DIR` can point at an explicit
 local checkout instead). The JSON report is written
 to the step summary and exposed as the `report` output. bhote dogfoods it
 report-only in `.github/workflows/diff-audit.yml` (its fixtures contain
-intentional sabotage patterns).
+intentional sabotage patterns), and the newer checks in `ci.yml`.
+
 ## Privilege split (systemd)
 
 Root only where enforcement truly needs it (canary traps, heartbeat,
@@ -467,7 +483,7 @@ set. Units in `deploy/systemd/`, install via
 - **`capsules-setup-crush`**: installs Crush via [`nixpt/setup-crush@v1`](https://github.com/nixpt/setup-crush) (pinned to `0.13.0` + SHA-256), runs `crush-pkg check --message-format json`, verifies `profile_emit.crush`, and compile-checks `capsules/*.crush` + `src/main.crush` with `crushc`.
 - **`capsules-full`**: builds a lean `crush-run` from public `nixpt/crush-ast` + sibling `nixpt/buckets`, checks out all locked deps from `capsule.lock`, and runs `./test.sh` (which tests `--fs-read-only`, `report.crush`, and `--strict` exit codes).
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) runs [`scripts/bump-version.sh`](scripts/bump-version.sh) on merges to `main` (`BUMPVER_RELEASE_ALL=1`) to bump SemVer (`patch` by default, `minor` for `feat:` or breaking on `0.x`), tag `vX.Y.Z`, and create a GitHub Release.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) runs [`scripts/bump-version.sh`](scripts/bump-version.sh) on merges to `main` (`BUMPVER_RELEASE_ALL=1`) to bump SemVer (`patch` by default, `minor` for `feat:` or breaking on `0.x`), tag `vX.Y.Z`, and create a GitHub Release. It first builds the program that the GitHub action downloads, in a job that can only read, and puts its SHA-256 into the tagged commit (`action/program.txt`).
 
 
 ## Access classifier (`bhote classify`)

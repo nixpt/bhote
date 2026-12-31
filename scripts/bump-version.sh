@@ -14,6 +14,12 @@
 #   BUMPVER_DRY_RUN=1          print what would happen without editing or pushing
 #   BUMPVER_MAIN_BRANCH=NAME   override branch check (default: main or master)
 #   BUMPVER_SKIP_RELEASE=1     push commit + tag without calling `gh release create`
+#   BUMPVER_PRINT_NEXT=1       print the next version on stdout and stop (nothing when
+#                              there is nothing to release)
+#   BUMPVER_SET_ONLY=1         write the version files and stop: no commit, tag or push
+#   BUMPVER_PROGRAM=FILE       the ready-made bhote program for the GitHub action: its
+#                              checksum goes into action/program.txt in the tagged commit,
+#                              and the file is attached to the release
 #
 # Version surfaces updated together:
 #   capsule.toml ([capsule] version)
@@ -168,6 +174,22 @@ fi
 
 log "last tag=${LAST_TAG:-none}  current=$CUR  host_current=${HOST_CUR:-none}  bump=$bump  next=$NEXT"
 
+if [ "${BUMPVER_PRINT_NEXT:-0}" = "1" ]; then
+  printf '%s\n' "$NEXT"
+  exit 0
+fi
+
+PROGRAM="${BUMPVER_PROGRAM:-}"
+if [ -n "$PROGRAM" ]; then
+  if ! [[ "$(basename "$PROGRAM")" =~ ^[a-z0-9_-]+$ ]]; then
+    log "BUMPVER_PROGRAM: the file name may only have a-z, 0-9, _ and -"
+    exit 1
+  fi
+  PROGRAM_SHA256="$(sha256sum < "$PROGRAM" | cut -d' ' -f1)"
+  # Not started here, not even to ask its version: this is the script that
+  # may push. Whoever builds the program checks that.
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
   log "DRY_RUN=1 — would update manifests, refresh locks, commit, and tag v${NEXT}."
   exit 0
@@ -224,6 +246,23 @@ if [ -f host/Cargo.toml ] && [ -f host/Cargo.lock ]; then
   fi
 fi
 
+if [ "${BUMPVER_SET_ONLY:-0}" = "1" ]; then
+  log "version files set to ${NEXT}; nothing committed"
+  exit 0
+fi
+
+# The action downloads its program by this version and checksum. Both are
+# in the tagged commit, so a pinned action can't be given another program.
+if [ -n "$PROGRAM" ]; then
+  {
+    echo "# The bhote program this version of the action downloads. The release"
+    echo "# writes the three lines below; do not edit them by hand."
+    echo "version=$NEXT"
+    echo "asset=$(basename "$PROGRAM")"
+    echo "sha256=$PROGRAM_SHA256"
+  } > action/program.txt
+fi
+
 # Append mechanical CHANGELOG.md entry only if CHANGELOG.md already exists.
 if [ -f CHANGELOG.md ]; then
   ENTRY_FILE="$(mktemp)"
@@ -260,7 +299,7 @@ if [ -f CHANGELOG.md ]; then
 fi
 
 # Stage each file individually so a missing or ignored file never aborts atomically.
-for f in capsule.toml host/Cargo.toml host/Cargo.lock Cargo.toml Cargo.lock VERSION CHANGELOG.md; do
+for f in capsule.toml host/Cargo.toml host/Cargo.lock Cargo.toml Cargo.lock VERSION CHANGELOG.md action/program.txt; do
   [ -f "$f" ] && ! git check-ignore -q "$f" && git add "$f"
 done
 
@@ -284,8 +323,14 @@ if git remote get-url origin >/dev/null 2>&1; then
   git push origin "v${NEXT}"
   log "pushed ${MAIN_BRANCH} + v${NEXT} to origin"
   if [ "${BUMPVER_SKIP_RELEASE:-0}" != "1" ] && command -v gh >/dev/null 2>&1; then
-    if gh release create "v${NEXT}" --title "v${NEXT}" --generate-notes --verify-tag --latest; then
+    if gh release create "v${NEXT}" ${PROGRAM:+"$PROGRAM"} --title "v${NEXT}" --generate-notes --verify-tag --latest; then
       log "created GitHub Release v${NEXT} (latest)"
+    elif [ -n "$PROGRAM" ]; then
+      # Without the file the tagged action can't get its program.
+      log "ERROR: gh release create failed. The tag is out, but the action's program is not attached."
+      log "Attach it by hand: gh release create v${NEXT} $(basename "$PROGRAM") --generate-notes --verify-tag"
+      log "sha256 $PROGRAM_SHA256"
+      exit 1
     else
       log "gh release create failed (non-fatal) — tag+push already succeeded"
     fi

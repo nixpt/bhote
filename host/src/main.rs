@@ -34,6 +34,7 @@ mod workflow_check;
 mod theft_signs;
 mod install_chain;
 mod scan_theft;
+mod ci_check;
 mod guards;
 mod injection;
 mod safe_exec;
@@ -765,6 +766,39 @@ enum Cmd {
         /// A repository or unpacked package, or one workflow file.
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+    /// The checks behind bhote's GitHub action: credential theft, leaked
+    /// secrets and hidden prompts, read from git and compared with the
+    /// base branch. Exit 0 fine, 1 a check in `fail` mode found something
+    /// certain, 2 could not check. See docs/GITHUB-ACTION.md.
+    CiCheck {
+        /// A git checkout.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Count only what is new since this branch left the base.
+        /// Without it the whole project counts.
+        #[arg(long)]
+        base: Option<String>,
+        /// The commit to look at.
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+        #[arg(long, value_enum, default_value = "warn")]
+        theft: ci_check::Mode,
+        #[arg(long, value_enum, default_value = "warn")]
+        secrets: ci_check::Mode,
+        #[arg(long, value_enum, default_value = "warn")]
+        prompts: ci_check::Mode,
+        #[arg(long, value_enum, default_value = "text")]
+        format: ci_check::Format,
+        /// Write everything found to this file.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Write SARIF 2.1.0 for code scanning to this file.
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Append a Markdown summary to this file.
+        #[arg(long)]
+        summary: Option<PathBuf>,
     },
     /// Evaluate declarative TOML/JSON host-posture policies (process
     /// allow/deny, child-guard, listening-port guard) against live state.
@@ -3068,6 +3102,29 @@ fn main() -> ExitCode {
             json,
         } => ported::cmd_agent_audit(home, policy, fix, json),
         Cmd::ScanTheft { path } => scan_theft::run(&path).map(ExitCode::from),
+        Cmd::CiCheck {
+            repo,
+            base,
+            head,
+            theft,
+            secrets,
+            prompts,
+            format,
+            json,
+            sarif,
+            summary,
+        } => Ok(ExitCode::from(ci_check::run(&ci_check::Options {
+            repo,
+            base,
+            head,
+            theft,
+            secrets,
+            prompts,
+            format,
+            json,
+            sarif,
+            summary,
+        }))),
         Cmd::ScanSecrets {
             path,
             vcs,

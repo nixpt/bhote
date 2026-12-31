@@ -202,3 +202,36 @@ fn a_workflow_it_cannot_read_is_a_warning() {
         (2, Some(1))
     );
 }
+
+#[test]
+fn a_workflow_that_starts_a_large_program_is_judged_file_by_file() {
+    // A release script that pulls in a whole project: one file knows AWS,
+    // one npm, one a cloud server, another uploads. No file has the chain.
+    let wf = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node tools/main.js\n";
+    let mut files: Vec<(String, String)> = (0..13)
+        .map(|i| (format!("tools/m{i}.js"), "module.exports = 1\n".to_string()))
+        .collect();
+    let main: String = (0..13).map(|i| format!("require('./m{i}.js')\n")).collect();
+    files.push((WF.into(), wf.into()));
+    files.push(("tools/main.js".into(), main));
+    let parts = [
+        "read(home + '/.aws/credentials')\n",
+        "read(home + '/.npmrc')\n",
+        "get('http://169.254.169.254/latest')\n",
+        "fetch(u, { method: 'POST', body })\n",
+    ];
+    for (i, p) in parts.iter().enumerate() {
+        files[i].1 = p.to_string();
+    }
+    let scan = |files: &[(String, String)]| {
+        let f: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        bhote("scan-theft", &Folder::new("large", &f))
+    };
+    let (code, lines) = scan(&files);
+    assert_eq!(code, 0, "{lines:?}");
+    // All of it in one of those files is the chain again.
+    files[5].1 = parts.concat();
+    let (code, lines) = scan(&files);
+    assert_eq!(code, 1, "{lines:?}");
+    assert!(kinds(&lines).contains(&"theft_workflow_logins"));
+}

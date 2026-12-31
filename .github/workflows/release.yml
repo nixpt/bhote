@@ -15,28 +15,95 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-main
   cancel-in-progress: false
 
+# The program is built in a job of its own, because building runs code of
+# every dependency. That job can only read, and the one that can write
+# never starts the finished program.
 jobs:
-  bump:
-    name: Bump SemVer & release
+  plan:
+    name: Next version
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore(release):')
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: next
+        env:
+          BUMPVER_PRINT_NEXT: "1"
+          BUMPVER_RELEASE_ALL: "1"
+          BUMPVER_ALLOW_MAJOR: ${{ inputs.allow_major == true && '1' || '0' }}
+          BUMPVER_MAIN_BRANCH: main
+        run: |
+          version="$(./scripts/bump-version.sh)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  program:
+    name: Build the action's program
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Static, so it also runs on older systems and in small containers.
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Set the version, build
+        env:
+          BUMPVER_VERSION: ${{ needs.plan.outputs.version }}
+          BUMPVER_SET_ONLY: "1"
+          BUMPVER_MAIN_BRANCH: main
+        run: |
+          ./scripts/bump-version.sh
+          RUSTFLAGS="--remap-path-prefix=$HOME=/build -C strip=symbols" \
+            cargo build --release --locked --manifest-path host/Cargo.toml --target x86_64-unknown-linux-musl
+          mkdir dist
+          cp host/target/x86_64-unknown-linux-musl/release/bhote dist/bhote-linux-x86_64
+      - name: Is it the right version, and does the action's script work with it?
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          test "$(dist/bhote-linux-x86_64 --version)" = "bhote $VERSION"
+          python3 -I scripts/test_action.py --program dist/bhote-linux-x86_64
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bhote-program
+          path: dist/bhote-linux-x86_64
+          if-no-files-found: error
+
+  bump:
+    name: Bump SemVer & release
+    needs: [plan, program]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bhote-program
+          path: ${{ runner.temp }}/program
       - name: Run scripts/bump-version.sh
         env:
           GH_TOKEN: ${{ github.token }}
-          BUMPVER_RELEASE_ALL: "1"
-          BUMPVER_ALLOW_MAJOR: ${{ inputs.allow_major == true && '1' || '0' }}
+          BUMPVER_VERSION: ${{ needs.plan.outputs.version }}
           BUMPVER_DRY_RUN: ${{ inputs.dry_run == true && '1' || '0' }}
           BUMPVER_MAIN_BRANCH: main
+          BUMPVER_PROGRAM: ${{ runner.temp }}/program/bhote-linux-x86_64
         run: ./scripts/bump-version.sh

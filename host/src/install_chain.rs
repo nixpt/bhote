@@ -272,8 +272,19 @@ fn reach(code: &str, dir: &str, files: &BTreeMap<&str, &[u8]>) -> Reach {
     r
 }
 
+/// Signs of a command and of what it starts. A whole program is judged
+/// file by file, as in [`check`]: a release script that pulls in half
+/// the project always reads something and sends something somewhere.
 pub fn signs_of(code: &str, dir: &str, files: &BTreeMap<&str, &[u8]>) -> Signs {
-    reach(code, dir, files).signs
+    let r = reach(code, dir, files);
+    if r.files <= WHOLE_PROGRAM {
+        return r.signs;
+    }
+    let mut signs = look(code);
+    if let Some(one) = r.in_one {
+        signs.add(&look(&String::from_utf8_lossy(files[one.as_str()])));
+    }
+    signs
 }
 
 fn exit_words(s: &Signs) -> &'static str {

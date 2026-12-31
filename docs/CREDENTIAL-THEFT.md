@@ -91,9 +91,10 @@ editor tasks on folder open, coding-agent session hooks) leads to code
 that collects several logins, or logins and the environment, and sends
 data or publishes. bhote follows the files the script names.
 
-A script that starts a whole program (more than 12 files) is judged file
-by file, because a large program always reads something and sends
-something somewhere. Code that nothing starts by itself is not judged.
+A script or workflow step that starts a whole program (more than 12
+files) is judged file by file, because a large program always reads
+something and sends something somewhere. Code that nothing starts by
+itself is not judged.
 
 ## Running programs: sign-in files out of reach
 
