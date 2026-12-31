@@ -145,3 +145,15 @@ automation probing, and unallowlisted egress is malicious. Fixtures:
 `fixtures/access_{genuine,suspicious,malicious}.ndjson` carry one
 web line each; `fixtures/web_fingerprint_bundle/` is the 10-source
 scanner fixture (sweep weight 110) both scanners must agree on.
+
+## The honest alternative
+
+`web_device_check` probing is flagged because it is typically covert:
+the user never sees what was collected or why. A service that needs a
+device check for a declared anti-fraud purpose can instead ask the
+user to issue a signed, category-only, short-lived attestation with
+visible consent — `bhote attest issue|verify`, SDF/1
+`bhote.device-check` v1. See [ATTESTATION.md](ATTESTATION.md),
+including how an attestation links to a registry entry or signed
+exception (`exception_ref` / `doc_id`) so a reviewed integration is
+auditable rather than allowlisted on faith.
