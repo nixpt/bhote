@@ -37,6 +37,13 @@ obfuscated exec, pipe-to-shell, injection (`LD_PRELOAD`), hidden ELF
 under script/media extensions, setuid, world-writable executables,
 archive path traversal, high-entropy blobs, canary hits.
 
+Credential theft is judged as a chain, not by single words: code that
+starts by itself at install and both collects logins and sends data, or
+a GitHub workflow that sends secrets away, blocks by itself. Doubts are
+reported with their reason; those of 10 points or less are shown and not
+counted. The same check runs alone as `bhote scan-theft`. See
+[CREDENTIAL-THEFT.md](CREDENTIAL-THEFT.md).
+
 ## Signature / manifest checks
 
 - `<artifact>.sha256` or sibling `SHA256SUMS`: verified against the

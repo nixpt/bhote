@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -32,6 +34,16 @@ jobs:
         run: cargo clippy --manifest-path host/Cargo.toml --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --release --manifest-path host/Cargo.toml
+      - name: Test the GitHub action's scripts
+        run: python3 -I scripts/test_action.py --program host/target/release/bhote
+      - name: Use the action itself on this change
+        uses: ./
+        with:
+          diff-audit: "false"
+          theft: fail
+          secrets: warn
+          prompts: warn
+          bhote-program: ${{ github.workspace }}/host/target/release/bhote
       - name: Test bhote-host with yara feature
         run: cargo test --manifest-path host/Cargo.toml --features yara
       - name: Clippy bhote-host with yara feature

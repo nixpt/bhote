@@ -111,6 +111,9 @@ by `host/` (`bhote`):
   only); a profile omitting `env_clear` defaults to scrubbed, and
   `profile-diff` flags scrub removal or an added `env_allow` entry
   as widening
+- `allow_credentials: []` (default): sign-in files stay unreadable, also
+  under `readonly_root`; each login is allowed by name
+  ([CREDENTIAL-THEFT.md](CREDENTIAL-THEFT.md))
 - `cgroup`: bounded `pids_max`, `memory_max_mb`, `cpu_quota_pct`
 
 **Warning:** `zandbox` `0.1.x` has `GHSA-3f3h-pqxc-9g5q` (fd inheritance).

@@ -1,8 +1,7 @@
-name: bhote diff-audit
+name: bhote pull request checks
 description: >-
-  Fail a PR whose diff weakens tests or sandbox guards (removed asserts,
-  skipped tests, sandbox_weakened, sensitive-file touches), using bhote's
-  zero-network Crush diff auditor.
+  Checks pull requests for weakened tests, credential theft, leaked secrets
+  and hidden prompts for coding agents.
 author: nixpt
 branding:
   icon: shield
@@ -13,10 +12,26 @@ inputs:
     description: Git ref to diff against (three-dot). Defaults to the PR base.
     required: false
     default: ${{ github.event.pull_request.base.sha }}
-  strict:
-    description: Exit 1 on high/critical findings (true) or report only (false).
+  diff-audit:
+    description: Look for removed asserts, skipped tests and weakened sandbox guards (true or false).
     required: false
     default: "true"
+  strict:
+    description: "diff-audit only: exit 1 on high/critical findings (true) or report only (false)."
+    required: false
+    default: "true"
+  theft:
+    description: "Credential theft in workflows and install scripts: off, warn or fail."
+    required: false
+    default: "off"
+  secrets:
+    description: "Keys and tokens left in the code: off, warn or fail."
+    required: false
+    default: "off"
+  prompts:
+    description: "Hidden or steering text in files that coding agents read: off, warn or fail."
+    required: false
+    default: "off"
   crush-version:
     description: Crush version installed via nixpt/setup-crush.
     required: false
@@ -25,6 +40,10 @@ inputs:
     description: SHA-256 pin for the Crush tarball (setup-crush requires it).
     required: false
     default: 8c51e7dcd8415146e48bf6a705e75b6f62e0c65093db9adc6b8d3cc56cf8f745
+  bhote-program:
+    description: Path of a bhote program to use for theft, secrets and prompts instead of the released one.
+    required: false
+    default: ""
 
 outputs:
   report:
@@ -33,18 +52,47 @@ outputs:
   exit-code:
     description: Gate exit code (1 = high/critical findings in strict mode).
     value: ${{ steps.gate.outputs.exit-code }}
+  result:
+    description: pass or fail, for theft, secrets and prompts together. Empty when all three are off.
+    value: ${{ steps.checks.outputs.result }}
+  findings-file:
+    description: Path of the JSON file with everything theft, secrets and prompts found.
+    value: ${{ steps.checks.outputs.findings-file }}
+  sarif-file:
+    description: Path of the same findings as SARIF, for github/codeql-action/upload-sarif.
+    value: ${{ steps.checks.outputs.sarif-file }}
 
 runs:
   using: composite
   steps:
-    - uses: nixpt/setup-crush@v1
+    - id: checks
+      if: ${{ inputs.theft != 'off' || inputs.secrets != 'off' || inputs.prompts != 'off' }}
+      shell: bash
+      env:
+        THEFT: ${{ inputs.theft }}
+        SECRETS: ${{ inputs.secrets }}
+        PROMPTS: ${{ inputs.prompts }}
+        BASE_REF: ${{ inputs.base-ref }}
+        BHOTE_DIR: ${{ github.action_path }}
+        BHOTE_PROGRAM: ${{ inputs.bhote-program }}
+      run: bash "$BHOTE_DIR/scripts/action-checks.sh"
+    # v1.0.0, by commit: pinning bhote then pins everything it uses.
+    - uses: nixpt/setup-crush@82ce42e6c9d6b12f7702854752e15db482c0e76e
+      if: ${{ inputs.diff-audit != 'false' }}
       with:
         version: ${{ inputs.crush-version }}
         sha256: ${{ inputs.crush-sha256 }}
     - id: gate
+      if: ${{ inputs.diff-audit != 'false' }}
       shell: bash
       env:
         BASE_REF: ${{ inputs.base-ref }}
         STRICT: ${{ inputs.strict }}
         BHOTE_DIR: ${{ github.action_path }}
       run: bash "$BHOTE_DIR/scripts/diff-audit-gate.sh"
+    # Last, so that one check's finding does not hide the other's.
+    - if: ${{ steps.checks.outputs.result == 'fail' }}
+      shell: bash
+      run: |
+        echo "bhote found something that should not be merged; see its first step"
+        exit 1

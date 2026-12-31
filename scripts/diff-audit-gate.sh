@@ -41,7 +41,15 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-git -C "$WORKSPACE" diff --no-color "$BASE_REF...HEAD" > "$TMP/pr.diff"
+# A .gitattributes line in the change itself (`* -diff`) would turn its
+# files into "Binary files differ" and hide them from the audit. An empty
+# tree as the source of attributes ignores it; git before 2.41 can't.
+GIT=(git -C "$WORKSPACE")
+EMPTY_TREE="$(git -C "$WORKSPACE" hash-object -t tree /dev/null)"
+if git -C "$WORKSPACE" --attr-source="$EMPTY_TREE" version > /dev/null 2>&1; then
+  GIT+=(--attr-source="$EMPTY_TREE")
+fi
+"${GIT[@]}" diff --no-color "$BASE_REF...HEAD" > "$TMP/pr.diff"
 if [ ! -s "$TMP/pr.diff" ]; then
   echo '{"ok":true,"finding_count":0,"findings":[],"note":"empty diff"}'
   exit 0
@@ -56,10 +64,18 @@ else
   ARGS+=(pr.diff)
 fi
 
+# The report quotes the change. GitHub's log obeys commands in what a
+# step prints, so commands are switched off around it by a random word.
+hush=""
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  hush="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  echo "::stop-commands::$hush"
+fi
 set +e
 "$CRUSH_RUN" "${ARGS[@]}" < /dev/null | tee "$TMP/report.json"
 code=${PIPESTATUS[0]}
 set -e
+[ -z "$hush" ] || printf '\n::%s::\n' "$hush"
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {

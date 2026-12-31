@@ -1,0 +1,5 @@
+# The bhote program this version of the action downloads. The release
+# writes the three lines below; do not edit them by hand.
+version=none
+asset=none
+sha256=none

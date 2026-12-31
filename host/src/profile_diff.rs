@@ -57,6 +57,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "namespaces",
     "env_clear",
     "env_allow",
+    "allow_credentials",
     "path_env",
     "cgroup",
     "fingerprint_mask",
@@ -256,6 +257,27 @@ fn compare_field(
                 ),
                 (false, true) => push_narrow!("environment clearing enabled".into()),
                 _ => {}
+            }
+        }
+        "allow_credentials" => {
+            // Each name puts one sign-in file back within reach.
+            let old: BTreeSet<String> = str_list(before, key)?.into_iter().collect();
+            let new: BTreeSet<String> = str_list(after, key)?.into_iter().collect();
+            for id in new.difference(&old) {
+                widened.push(Change {
+                    field: key.to_string(),
+                    before: json!(false),
+                    after: json!(true),
+                    reason: format!("sign-in files put within reach: {id}"),
+                });
+            }
+            for id in old.difference(&new) {
+                narrowed.push(Change {
+                    field: key.to_string(),
+                    before: json!(true),
+                    after: json!(false),
+                    reason: format!("sign-in files kept out of reach: {id}"),
+                });
             }
         }
         "env_allow" => {
@@ -676,6 +698,16 @@ mod tests {
         assert!(r.widened.is_empty());
         assert!(r.narrowed.is_empty());
         assert!(r.changed.is_empty());
+    }
+
+    #[test]
+    fn allowing_a_login_widens() {
+        let mut after = base();
+        after["allow_credentials"] = json!(["npm", "aws"]);
+        let r = diff_profiles(&base(), &after).unwrap();
+        assert!(!r.ok && r.widened.len() == 2 && r.narrowed.is_empty(), "{r:?}");
+        let r = diff_profiles(&after, &base()).unwrap();
+        assert!(r.widened.is_empty() && r.narrowed.len() == 2, "{r:?}");
     }
 
     #[test]
