@@ -425,12 +425,14 @@ print("all good")
 "#;
 
     /// Asked of the system, not of the code under test: a mistake there
-    /// must fail these tests, not skip them.
+    /// must fail these tests, not skip them. BHOTE_REQUIRE_NETNS=1 (set
+    /// in CI) turns a skip into a failure.
     fn namespaces_allowed() -> bool {
-        std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--net", "true"])
-            .status()
-            .is_ok_and(|status| status.success())
+        std::env::var_os("BHOTE_REQUIRE_NETNS").is_some()
+            || std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net", "true"])
+                .status()
+                .is_ok_and(|status| status.success())
     }
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -651,7 +653,10 @@ print("all good")
             .unwrap();
         assert!(!out.printed.contains("uploaded"), "{}", out.printed);
         assert_eq!(out.summary["upload_limit_hit"], true);
-        assert!(out.printed.contains("second try failed: proxy answered 403"));
+        assert!(
+            out.printed
+                .contains("second try failed: proxy answered 403")
+        );
         assert_eq!(out.summary["refused"][0]["reason"], "upload limit reached");
         assert!(out.received.len() <= 1024 * 1024, "{}", out.received.len());
     }

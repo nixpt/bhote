@@ -58,18 +58,22 @@ fn bhote(args: &[&str]) -> Output {
 }
 
 /// True, with a note, when this machine does not allow the namespace.
-/// The system is asked too: a mistake in bhote must fail, not skip.
+/// The system is asked, not bhote: a mistake in bhote must fail, not skip.
+/// BHOTE_REQUIRE_NETNS=1 (set in CI) turns a skip into a failure.
 fn cannot_confine(out: &Output) -> bool {
-    let err = String::from_utf8_lossy(&out.stderr);
-    let skip = err.contains("cannot confine network access")
-        && !Command::new("unshare")
-            .args(["--user", "--map-root-user", "--net", "true"])
-            .status()
-            .is_ok_and(|status| status.success());
-    if skip {
-        eprintln!("SKIPPED, not tested here: {err}");
+    let allowed = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if allowed || std::env::var_os("BHOTE_REQUIRE_NETNS").is_some() {
+        return false;
     }
-    skip
+    assert!(!out.status.success(), "launched without a namespace");
+    eprintln!(
+        "SKIPPED, not tested here: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
 }
 
 const ASK_FOR_UNLISTED: &str = r#"
